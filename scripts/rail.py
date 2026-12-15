@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """12306 官方接口最小客户端：余票、票价、停站查询。
 
-零第三方依赖，只用标准库。所有输出为 UTF-8 文本或 JSON，便于继续加工。
+零第三方依赖，只用标准库。所有输出为 UTF-8 文本或 JSON，便于继续加工。适用于任意城市对。
 
 用法：
-    python rail.py stations --search 南昌
-    python rail.py trains  --date 2027-01-08 --from 南昌 --to 上海
-    python rail.py price   --date 2027-01-08 --from 南昌 --to 上海 --train V1187
-    python rail.py stops   --date 2027-01-08 --from 南昌 --to 上海 --train V1187
+    python rail.py stations --search 上海
+    python rail.py trains  --date 2027-01-08 --from 出发城市 --to 目的城市 --after 18:00
+    python rail.py trains  --date 2027-01-08 --from 出发城市 --to 目的城市 --arrive-before 08:00
+    python rail.py price   --date 2027-01-08 --from 出发城市 --to 目的城市 --train V1187
+    python rail.py stops   --date 2027-01-08 --from 出发城市 --to 目的城市 --train V1187
 """
 
 from __future__ import annotations
@@ -62,7 +63,7 @@ class Client:
         )
         with self.opener.open(req, timeout=self.timeout) as resp:
             raw = resp.read()
-        # 12306 常返回带 BOM 的 UTF-8，直接 json.loads 会报 Unexpected character '\\ufeff'
+        # 12306 常返回带 BOM 的 UTF-8，直接 json.loads 会报 Unexpected character '\ufeff'
         return raw.decode("utf-8-sig", errors="replace")
 
     def init(self) -> None:
@@ -172,6 +173,7 @@ def parse_row(row: str, code2name: dict[str, str]) -> dict:
         "end_station": code2name.get(get(5), get(5)),
         "depart": get(8),
         "arrive": get(9),
+        "arrive_next_day": bool(get(9)) and bool(get(8)) and get(9) < get(8),
         "duration": get(10),
         "can_buy": get(11),
         "from_no": get(16),
@@ -225,22 +227,24 @@ def print_table(rows: list[dict]) -> None:
     if not rows:
         print("（无符合条件的车次）")
         return
-    head = f"{'车次':<8}{'出发':<10}{'开':<6}{'到达':<10}{'到':<6}{'历时':<7}席别"
+    head = f"{'车次':<8}{'出发':<10}{'开':<6}{'到达':<10}{'到':<10}{'历时':<7}席别"
     print(head)
     print("-" * 110)
     for r in rows:
         seats = " ".join(f"{k}{v}" for k, v in r["seats"].items())
+        arrive = r["arrive"] + ("+1" if r.get("arrive_next_day") else "")
         print(
             f"{r['train']:<8}{r['from_station']:<10}{r['depart']:<6}"
-            f"{r['to_station']:<10}{r['arrive']:<6}{r['duration']:<7}{seats}"
+            f"{r['to_station']:<10}{arrive:<10}{r['duration']:<7}{seats}"
         )
+    print("（到达时刻带 +1 表示次日到达）")
 
 
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
-    ap = argparse.ArgumentParser(description="12306 余票/票价/停站查询")
+    ap = argparse.ArgumentParser(description="12306 余票/票价/停站查询，适用任意城市对")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p1 = sub.add_parser("stations", help="按关键字查车站电报码")
@@ -254,6 +258,8 @@ def main() -> None:
     p2.add_argument("--train", help="只保留该车次（可逗号分隔）")
     p2.add_argument("--after", help="只看该时刻之后发车，如 18:00")
     p2.add_argument("--before", help="只看该时刻之前发车")
+    p2.add_argument("--arrive-after", dest="arrive_after", help="只看该时刻之后到达，如 20:00")
+    p2.add_argument("--arrive-before", dest="arrive_before", help="只看该时刻之前到达，如 08:00；筛夜车用")
     p2.add_argument("--json", action="store_true")
 
     p3 = sub.add_parser("price", help="查指定车次票价")
@@ -296,6 +302,10 @@ def main() -> None:
         if getattr(args, "after", None) and r["depart"] < args.after:
             return False
         if getattr(args, "before", None) and r["depart"] > args.before:
+            return False
+        if getattr(args, "arrive_after", None) and r["arrive"] < args.arrive_after:
+            return False
+        if getattr(args, "arrive_before", None) and r["arrive"] > args.arrive_before:
             return False
         return True
 
