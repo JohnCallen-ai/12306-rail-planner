@@ -1,0 +1,38 @@
+name: sync-v231
+on:
+  push:
+    paths:
+      - relay.trigger
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: fetch-and-verify
+        run: |
+          set -e
+          curl -fsSL -o scripts/rail.py "https://aka.doubaocdn.com/s/QMtQd1Iplp"
+          curl -fsSL -o scripts/report_html.py "https://aka.doubaocdn.com/s/4vHSDjIUNk"
+          curl -fsSL -o scripts/selftest.py "https://aka.doubaocdn.com/s/wYt0zGkS0J"
+          curl -fsSL -o SKILL.md "https://aka.doubaocdn.com/s/unB22czjLD"
+          curl -fsSL -o README.md "https://aka.doubaocdn.com/s/yGRQt0p19H"
+          curl -fsSL -o "变更说明-v2.3.md" "https://aka.doubaocdn.com/s/q1TUIu4w1K"
+          sha256sum -c <<'EOF'
+          09036d0aa85a2c11f0fbb8425f23764e17a247a31213d84302a7f9600c799f58  scripts/rail.py
+          170cac30aecfb571cfac5fdd80236384e69af47d70f0f16a068c9121376d343c  scripts/report_html.py
+          f2cde27206a5d9c34e950aa420e4de2cfc9423dc00b706259368a6ec18d9008c  scripts/selftest.py
+          805c5ea5eba89a0f8e752a29316c156d8ef3c2849af292dd6e0a0c85dcb0d342  SKILL.md
+          38f64f9439dfc780f4f8bffcab7a2e6c54c3bf63b43cdf70cdb1456448311a7b  README.md
+          d596fa7c4b7dd4d154af68e6f473facafd12aa23c1af44dc77c250c7c5e5e32f  变更说明-v2.3.md
+          EOF
+      - name: commit-and-cleanup
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -f .github/workflows/sync-v231.yml relay.trigger
+          git add -A
+          git commit -m "feat(filter): v2.3.1 time filters (first-dep/night-dep, day-aware arrival, via, duration, sort)"
+          git push
