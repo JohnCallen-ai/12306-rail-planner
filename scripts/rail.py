@@ -344,6 +344,26 @@ def print_table(rows: list[dict]) -> None:
     print("（到达时刻带 +1 表示次日到达）")
 
 
+def kb_province_map(kb: dict) -> dict[str, str]:
+    """站名 → 省（读 stations-kb.json）。"""
+    m: dict[str, str] = {}
+    for prov, v in kb.get("provinces", {}).items():
+        for city, cv in v.get("cities", {}).items():
+            for nm, _code in cv.get("stations", []):
+                m[nm] = prov
+    return m
+
+
+def kb_city_stations(kb: dict, name: str) -> list[str]:
+    """站名 → 同城全部站名（读 stations-kb.json）。找不到就返回自身。"""
+    for prov, v in kb.get("provinces", {}).items():
+        for city, cv in v.get("cities", {}).items():
+            names = [x[0] for x in cv.get("stations", [])]
+            if name in names:
+                return names
+    return [name]
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -397,6 +417,20 @@ def main() -> None:
     p5.add_argument("--json", action="store_true")
     p5.add_argument("--refresh", action="store_true")
     p5.add_argument("--no-cache", dest="no_cache", action="store_true")
+
+    p6 = sub.add_parser("gateway", help="收口站倒推（综合方案，默认）：直达兜底→收口站表G→收口站查→stops展开上客站→前段可达")
+    p6.add_argument("--date", required=True)
+    p6.add_argument("--from", dest="frm", required=True, help="出发城市，如 南昌")
+    p6.add_argument("--to", required=True, help="到达站，如 上海南（12306 会按同城展开）")
+    p6.add_argument("--accept", help="可接受的到达站，逗号分隔；默认=同城全部站（读站表知识库）")
+    p6.add_argument("--arrive-before", dest="arrive_before", required=True, help="到达上限，如 12:00（跨日到达也算）")
+    p6.add_argument("--after", help="前段发车下限，如 18:00")
+    p6.add_argument("--province", required=True, help="出发省，如 江西：G 与上客站按 该省+邻省 过滤")
+    p6.add_argument("--margin", type=int, default=30, help="前段到达与后段发车的最小余量（分钟），默认 30")
+    p6.add_argument("--skip-front", dest="skip_front", action="store_true", help="跳过第 5 步前段可达查询（调试用）")
+    p6.add_argument("--json", action="store_true")
+    p6.add_argument("--refresh", action="store_true")
+    p6.add_argument("--no-cache", dest="no_cache", action="store_true")
 
     args = ap.parse_args()
 
@@ -504,6 +538,158 @@ def main() -> None:
                 print("未能查询的邻站：" + _join_short(failed))
             if cache_hits:
                 print(f"（{cache_hits}/{len(hub_items)} 个锚点读自本地缓存，{QUERY_TTL_DAYS} 天内有效；--refresh 可强制重查）")
+        return
+
+    if args.cmd == "gateway":
+        frm = resolve_station(stations, args.frm)
+        to = resolve_station(stations, args.to)
+        kb = load_kb()
+        name2prov = kb_province_map(kb)
+        scope = {args.province} | set((kb.get("adjacency") or {}).get(args.province) or [])
+        _to_prov = name2prov.get(to["name"])
+        if _to_prov:  # 到达省及其邻省也要纳入（如 南昌→上海：江苏是上海邻省，南京/苏州方向的车不能漏）
+            scope.add(_to_prov)
+            scope |= set((kb.get("adjacency") or {}).get(_to_prov) or [])
+        accept = ({x.strip() for x in args.accept.split(",") if x.strip()}
+                  if args.accept else set(kb_city_stations(kb, to["name"])))
+        accept.add(to["name"])
+        code2name = {s["code"]: s["name"] for s in stations}
+        name2code = {s["name"]: s["code"] for s in stations}
+
+        def arriving(rows: list[dict]) -> list[dict]:
+            out = []
+            for r in rows:
+                if r["to_station"] not in accept:
+                    continue
+                if r["arrive"] == "24:00" or r["duration"] == "99:59":
+                    continue
+                if not (r["arrive_next_day"] or r["arrive"] <= args.arrive_before):
+                    continue
+                out.append(r)
+            return out
+
+        # 1) 直达兜底
+        raw, _ = get_trains(client, args.date, frm["code"], to["code"],
+                            refresh=args.refresh, no_cache=args.no_cache)
+        direct = arriving([parse_row(x, code2name) for x in raw])
+
+        # 2) G = 直达车 stops 并集（按 出发省+邻省 过滤，排除到达站本身）
+        g_names: list[str] = []
+        seen_g: set[str] = set()
+        for r in direct:
+            st, _ = get_stops(client, args.date, r["train_no"], r["from_code"], r["to_code"],
+                              refresh=args.refresh, no_cache=args.no_cache)
+            for s in st:
+                nm = s.get("station_name")
+                if not nm or nm in accept or nm in seen_g:
+                    continue
+                if name2prov.get(nm) not in scope:
+                    continue
+                seen_g.add(nm)
+                g_names.append(nm)
+        g_size = len(g_names)
+
+        # 3) 收口站逐个查 → 到达车次；4) stops 展开上客站 + 自愈（上一站不在 G 的补进来，同轮再查一轮）
+        hits: dict[str, dict] = {}
+        fail_g: list[str] = []
+        ups: dict[str, set] = {}
+        healed: list[str] = []
+        queue = list(g_names)
+        for _rd in range(3):
+            new_hits: dict[str, dict] = {}
+            for nm in queue:
+                code = name2code.get(nm)
+                if not code:
+                    if nm in g_names:
+                        fail_g.append(nm)
+                    continue
+                try:
+                    raw2, _ = get_trains(client, args.date, code, to["code"],
+                                         refresh=args.refresh, no_cache=args.no_cache)
+                except SystemExit:
+                    if nm in g_names:
+                        fail_g.append(nm)
+                    continue
+                for x in arriving([parse_row(r, code2name) for r in raw2]):
+                    if x["train"] not in hits:
+                        new_hits.setdefault(x["train"], x)
+            if not new_hits:
+                break
+            hits.update(new_hits)
+            next_q: list[str] = []
+            for t, x in new_hits.items():
+                st, _ = get_stops(client, args.date, x["train_no"], x["from_code"], x["to_code"],
+                                  refresh=args.refresh, no_cache=args.no_cache)
+                names = [s.get("station_name") for s in st]
+                if len(names) >= 2:
+                    prev = names[-2]
+                    if prev and prev not in seen_g and prev not in accept and name2prov.get(prev) in scope:
+                        seen_g.add(prev)
+                        healed.append(prev)
+                        next_q.append(prev)
+                for nm in names[:-1]:
+                    if nm and nm not in accept and name2prov.get(nm) in scope:
+                        ups.setdefault(nm, set()).add(t)
+            if not next_q:
+                break
+            queue = next_q
+
+        # 5) 前段可达：出发城市 → 上客站
+        front: dict[str, list] = {}
+        for nm in ([] if args.skip_front else ups):
+            code = name2code.get(nm)
+            if not code:
+                continue
+            try:
+                raw3, _ = get_trains(client, args.date, frm["code"], code,
+                                     refresh=args.refresh, no_cache=args.no_cache)
+            except SystemExit:
+                continue
+            rs = [parse_row(r, code2name) for r in raw3]
+            rs = [r for r in rs if r["arrive"] != "24:00" and r["duration"] != "99:59"]
+            if args.after:
+                rs = [r for r in rs if r["depart"] >= args.after]
+            front[nm] = rs
+
+        coverage = (f"到达车次清单：直达兜底 {len(direct)} 趟 → G {g_size} 站（{args.province}+邻省过滤，"
+                    f"{args.date} 图）→ 命中到{to['name']}车 {len(hits)} 趟 → 上客站 {len(ups)} 个 → "
+                    f"前段查 {len(front)} 站 → 自愈新增 {len(healed)} 站" + (f"（{','.join(healed)}）" if healed else ""))
+        out = {
+            "meta": {
+                "built_at": time.strftime("%Y-%m-%d %H:%M"),
+                "date": args.date, "from": frm["name"], "to": to["name"], "accept": sorted(accept),
+                "arrive_before": args.arrive_before, "after": args.after,
+                "province": args.province, "scope": sorted(scope),
+            },
+            "stats": {"direct": len(direct), "G": g_size, "hits": len(hits), "ups": len(ups),
+                      "front": len(front), "healed": healed, "fail_g": fail_g},
+            "coverage": coverage,
+            "G": g_names + healed,
+            "direct": direct,
+            "hits": list(hits.values()),
+            "ups": {k: sorted(v) for k, v in ups.items()},
+            "front": front,
+        }
+        gd = CACHE / "gateway"
+        gd.mkdir(parents=True, exist_ok=True)
+        fp = gd / f"gateway_{to['code']}_{args.date}.json"
+        fp.write_text(json.dumps(out, ensure_ascii=False), "utf-8")
+        if args.json:
+            print(json.dumps({k: out[k] for k in ("meta", "stats", "coverage", "G")} |
+                             {"hits": [{"train": x["train"], "from": x["from_station"], "depart": x["depart"],
+                                        "to": x["to_station"], "arrive": x["arrive"],
+                                        "next_day": x["arrive_next_day"]} for x in out["hits"]],
+                              "ups": out["ups"]}, ensure_ascii=False, indent=2))
+        else:
+            print(coverage)
+            print(f"G({g_size}): " + _join_short(g_names))
+            for t, x in sorted(hits.items(), key=lambda kv: kv[1]["arrive"]):
+                up_list = sorted(k for k, v in ups.items() if t in v)
+                print(f"  {t:7}{x['from_station']} {x['depart']} → {x['to_station']} {x['arrive']}"
+                      f"{'+1' if x['arrive_next_day'] else ''}   上客站: {_join_short(up_list, 12)}")
+            if fail_g:
+                print("未解析/查询失败的收口站：" + _join_short(fail_g))
+            print(f"（结果已落盘：{fp}）")
         return
 
     frm = resolve_station(stations, args.frm)
