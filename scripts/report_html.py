@@ -129,7 +129,9 @@ td.num{white-space:nowrap;font-variant-numeric:tabular-nums}
 .legend{color:var(--sub);font-size:12px;margin-top:6px}
 .empty{padding:36px;text-align:center;color:var(--sub)}
 .sep{width:1px;height:20px;background:var(--line);margin:0 2px}
-@media (max-width:760px){.hide-sm{display:none}.wrap{padding:10px 8px 48px}}
+.fbody.hide{display:none}
+#toggleF{white-space:nowrap}
+@media (max-width:760px){.hide-sm{display:none}.wrap{padding:10px 8px 48px}.filters{position:static;box-shadow:none}}
 """
 
 JS = r"""
@@ -370,10 +372,11 @@ window.__copy = i=>{
 };
 function fallbackCopy(txt,done){ const ta=document.createElement('textarea'); ta.value=txt; document.body.appendChild(ta); ta.select(); try{document.execCommand('copy');}catch(e){} document.body.removeChild(ta); done(); }
 
+function blurEl(el){ try{ if(el && el.blur) el.blur(); }catch(e){} }   // 手机上收起时间选择器/键盘，让页面能滑回列表
 function bindTime(id, key){
   const el=$(id);
   el.addEventListener('input',e=>{ state[key]=e.target.value; render(); });
-  el.addEventListener('change',e=>{ state[key]=e.target.value; render(); });
+  el.addEventListener('change',e=>{ state[key]=e.target.value; render(); blurEl(e.target); });
 }
 function bindCheck(id, key){
   $(id).addEventListener('change',e=>{ state[key]=e.target.checked; render(); });
@@ -397,24 +400,32 @@ function bind(){
     el.addEventListener('click',()=>{
       const k=el.getAttribute('data-quick'), v=el.getAttribute('data-val');
       state[k] = (String(state[k])===v) ? '' : v;
-      syncInputs(); render();
+      syncInputs(); render(); blurEl(document.activeElement);
     });
   });
   $('#q').addEventListener('input',e=>{ state.q=e.target.value; render(); });
-  $('#from').addEventListener('change',e=>{ state.from=e.target.value; render(); });
-  $('#arriveMode').addEventListener('change',e=>{ state.arriveMode=e.target.value; render(); });
+  $('#q').addEventListener('change',e=>{ blurEl(e.target); });
+  $('#from').addEventListener('change',e=>{ state.from=e.target.value; render(); blurEl(e.target); });
+  $('#arriveMode').addEventListener('change',e=>{ state.arriveMode=e.target.value; render(); blurEl(e.target); });
   bindTime('#depGe','depGe'); bindTime('#depLe','depLe');
   bindTime('#nightGe','nightGe'); bindTime('#nightLe','nightLe');
   bindTime('#arriveBy','arriveBy');
   bindCheck('#nightMidnight','nightMidnight'); bindCheck('#nextDayOnly','nextDayOnly');
   bindCheck('#sleeperOnly','sleeperOnly'); bindCheck('#hideSold','hideSold');
   bindCheck('#hideOver','hideOver'); bindCheck('#starOnly','starOnly');
-  $('#durMax').addEventListener('change',e=>{ state.durMax=e.target.value; render(); });
-  $('#maxWait').addEventListener('change',e=>{ state.maxWait=e.target.value; render(); });
-  $('#berth').addEventListener('change',e=>{ state.berth=e.target.value; render(); });
+  $('#durMax').addEventListener('change',e=>{ state.durMax=e.target.value; render(); blurEl(e.target); });
+  $('#maxWait').addEventListener('change',e=>{ state.maxWait=e.target.value; render(); blurEl(e.target); });
+  $('#berth').addEventListener('change',e=>{ state.berth=e.target.value; render(); blurEl(e.target); });
   $('#minP').addEventListener('input',e=>{ state.priceMin=e.target.value; render(); });
   $('#maxP').addEventListener('input',e=>{ state.priceMax=e.target.value; render(); });
-  $('#sort').addEventListener('change',e=>{ state.sort=e.target.value; render(); });
+  $('#minP').addEventListener('change',e=>{ blurEl(e.target); });
+  $('#maxP').addEventListener('change',e=>{ blurEl(e.target); });
+  $('#sort').addEventListener('change',e=>{ state.sort=e.target.value; render(); blurEl(e.target); });
+  $('#toggleF').addEventListener('click',()=>{
+    const b=$('#fbody'); const hid=b.classList.toggle('hide');
+    $('#toggleF').textContent = hid?'展开筛选':'收起筛选';
+    blurEl(document.activeElement);
+  });
   $('#reset').addEventListener('click',reset);
   $('#facets').addEventListener('click',e=>{
     const el=e.target.closest('[data-facet]'); if(!el) return;
@@ -474,8 +485,10 @@ def build_html(data: dict, plan_path: Path) -> str:
       <span class="sep"></span>
       <label><input id="starOnly" type="checkbox"> 只看 ★ 优选</label>
       <span class="sep"></span>
+      <button id="toggleF">收起筛选</button>
       <button id="reset">重置筛选</button>
     </div>
+    <div id="fbody">
 
     <div class="row">
       <span class="grp">首段出发</span>
@@ -559,6 +572,7 @@ def build_html(data: dict, plan_path: Path) -> str:
     <div class="row" style="margin-top:2px">
       <span class="muted" style="font-size:12px">经某站换乘（点一下＝只看经该站换乘，可多选，再点取消）：</span>
       <div class="facet" id="facets"></div>
+    </div>
     </div>
     <div class="count" id="stat"></div>
   </div>
