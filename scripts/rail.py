@@ -1300,8 +1300,9 @@ def main() -> None:
             lines.append("")
             lines.append(f"提示：另有 D 组（绕路/不推荐）{counts['D']} 条没有列出（比如先往反方向折返再去终点的路线）。想看可以说“看绕路”，或重跑加 --show-detour。")
         summary = {"file": str(gpath), "date": date, "from": meta["from"], "to": meta["to"],
-                   "counts": counts, "total": len(plans), "budget": args.budget, "berth": args.berth,
-                   "detour_tol": tol, "show_detour": bool(args.show_detour)}
+                   "after": meta.get("after"), "arrive_before": meta.get("arrive_before"),
+                   "max_transfers": max_tr, "counts": counts, "total": len(plans), "budget": args.budget,
+                   "berth": args.berth, "detour_tol": tol, "show_detour": bool(args.show_detour)}
         pd = CACHE / "plans"
         pd.mkdir(parents=True, exist_ok=True)
         plan_json = pd / (f"plan_{meta['to']}_{date}{'_no-price' if args.no_price else ''}.json")

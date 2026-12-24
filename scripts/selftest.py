@@ -168,10 +168,29 @@ def test_misc():
     print("PASS 5 席别余票别名 / 跨零点经停时间累计")
 
 
+def test_report_filter_rules():
+    """筛选器时间口径：首段/夜车出发按出发日 00:00 起算；到达按“当日≤时刻 或 跨日≤次日时刻”。"""
+    import report_html as rep
+    assert rep.hm("20:00") == 1200 and rep.hm("19:30") == 1170 and rep.hm("") is None
+    # 出发窗口：≥20:00 含 20:00 与次日 00:30（夜车跨零点发车，绝对分钟 1470）
+    assert rep.dep_ok(20 * 60, "20:00", None) is True
+    assert rep.dep_ok(19 * 60 + 59, "20:00", None) is False
+    assert rep.dep_ok(24 * 60 + 30, "20:00", None) is True
+    assert rep.dep_ok(24 * 60 + 30, None, "23:00") is False   # ≤23:00 只认当日 23:00 前发车
+    assert rep.dep_ok(22 * 60, "20:00", "23:00") is True
+    # 到达不晚于 12:00：当日 11:00 可、当日 22:00 不可（不能把白天到的算成次日 12 点前到）、次日 10:00 可、次日 13:00 不可
+    assert rep.arrive_ok(11 * 60, 12 * 60) is True
+    assert rep.arrive_ok(22 * 60, 12 * 60) is False
+    assert rep.arrive_ok(24 * 60 + 10 * 60, 12 * 60) is True
+    assert rep.arrive_ok(24 * 60 + 13 * 60, 12 * 60) is False
+    print("PASS 6 筛选器时间口径（首段/夜车出发窗口、到达按日判断）")
+
+
 if __name__ == "__main__":
     test_last_mile()
     test_monotonic()
     test_completeness()
     test_detour()
     test_misc()
+    test_report_filter_rules()
     print("\n全部通过（离线自测，不依赖 12306，不写死任何真实城市答案）")
