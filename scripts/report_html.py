@@ -144,7 +144,9 @@ const plans = (DATA.plans||[]).map((p,i)=>{
   const night = (p.legs||[]).find(l=>l.night) || null;
   const vias = [];
   for(let k=0;k<p.legs.length-1;k++){ vias.push(p.legs[k].to); }
+  const last = p.legs && p.legs[p.legs.length-1];
   return Object.assign({_i:i, _dep:first?first.dep_abs:null, _night:night, _via:vias,
+    _arr:(p.arrive_station || (last&&last.to) || ''),
     _conn:(p.legs||[]).some(l=>l.src==='conn'), _dur:(first && p.arrive!=null)?p.arrive-first.dep_abs:null}, p);
 });
 const $ = s=>document.querySelector(s);
@@ -158,9 +160,12 @@ const DEF = {depGe:SUM.after||'', depLe:'', nightGe:'', nightLe:'', nightMidnigh
   arriveBy:SUM.arrive_before||'', nextDayOnly:false, durMax:'', maxWait:'',
   priceMin:'', priceMax:'', sleeperOnly:false, berth:'', hideSold:false, hideOver:false, starOnly:false};
 const state = Object.assign({q:'', groups:new Set(['直达','A','B','C']), showD:false,
-  from:'', arriveMode:'', vias:new Set(), sort:'star', open:new Set()}, DEF);
+  from:'', to:'', arriveMode:'', vias:new Set(), sort:'star', open:new Set()}, DEF);
 
 const froms = [...new Set(plans.map(p=>p.legs[0]&&p.legs[0].from).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'zh'));
+const fromCount = {}; plans.forEach(p=>{ const s=p.legs[0]&&p.legs[0].from; if(s) fromCount[s]=(fromCount[s]||0)+1; });
+const tos = [...new Set(plans.map(p=>p._arr).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'zh'));
+const toCount = {}; plans.forEach(p=>{ if(p._arr) toCount[p._arr]=(toCount[p._arr]||0)+1; });
 // 夜车席别（动态从数据里取）
 const nightSeats = {};
 plans.forEach(p=>{ if(p._night && p._night.seat) nightSeats[p._night.seat]=(nightSeats[p._night.seat]||0)+1; });
@@ -185,6 +190,7 @@ function pass(p, opt){
     }
   }
   if(state.from && p.legs[0].from!==state.from) return false;
+  if(state.to && p._arr!==state.to) return false;
   if(state.arriveMode==='conn' && !p._conn) return false;
   if(state.arriveMode==='direct' && p._conn) return false;
   if(!depOk(p._dep, state.depGe, state.depLe)) return false;
@@ -299,7 +305,7 @@ function syncInputs(){
   $('#minP').value=state.priceMin; $('#maxP').value=state.priceMax;
   $('#sleeperOnly').checked=state.sleeperOnly; $('#berth').value=state.berth;
   $('#hideSold').checked=state.hideSold; $('#hideOver').checked=state.hideOver; $('#starOnly').checked=state.starOnly;
-  $('#from').value=state.from; $('#arriveMode').value=state.arriveMode; $('#sort').value=state.sort;
+  $('#from').value=state.from; $('#to').value=state.to; $('#arriveMode').value=state.arriveMode; $('#sort').value=state.sort;
   $('#q').value=state.q;
 }
 
@@ -383,7 +389,7 @@ function bindCheck(id, key){
 }
 function reset(){
   Object.assign(state, DEF);
-  state.q=''; state.groups=new Set(['直达','A','B','C']); state.showD=false; state.from=''; state.arriveMode='';
+  state.q=''; state.groups=new Set(['直达','A','B','C']); state.showD=false; state.from=''; state.to=''; state.arriveMode='';
   state.vias=new Set(); state.sort='star'; state.open=new Set();
   syncInputs(); render();
 }
@@ -406,6 +412,7 @@ function bind(){
   $('#q').addEventListener('input',e=>{ state.q=e.target.value; render(); });
   $('#q').addEventListener('change',e=>{ blurEl(e.target); });
   $('#from').addEventListener('change',e=>{ state.from=e.target.value; render(); blurEl(e.target); });
+  $('#to').addEventListener('change',e=>{ state.to=e.target.value; render(); blurEl(e.target); });
   $('#arriveMode').addEventListener('change',e=>{ state.arriveMode=e.target.value; render(); blurEl(e.target); });
   bindTime('#depGe','depGe'); bindTime('#depLe','depLe');
   bindTime('#nightGe','nightGe'); bindTime('#nightLe','nightLe');
@@ -436,7 +443,8 @@ function bind(){
 }
 
 function init(){
-  $('#from').innerHTML = '<option value="">全部出发站</option>' + froms.map(s=>`<option value="${esc(s)}">${esc(s)}</option>`).join('');
+  $('#from').innerHTML = '<option value="">全部始发站</option>' + froms.map(s=>`<option value="${esc(s)}">${esc(s)}（${fromCount[s]||0}）</option>`).join('');
+  $('#to').innerHTML = '<option value="">全部到站</option>' + tos.map(s=>`<option value="${esc(s)}">${esc(s)}（${toCount[s]||0}）</option>`).join('');
   $('#berth').innerHTML = '<option value="">任意</option>' + Object.entries(nightSeats).sort((a,b)=>b[1]-a[1]).map(([s,n])=>`<option value="${esc(s)}">${esc(s)}（${n}）</option>`).join('');
   const sum = SUM;
   document.title = `${sum.from||''}→${sum.to||''} 方案筛选器`;
@@ -536,7 +544,8 @@ def build_html(data: dict, plan_path: Path) -> str:
     </div>
 
     <div class="row">
-      <label>出发站 <select id="from"></select></label>
+      <label>始发站 <select id="from"></select></label>
+      <label>到站 <select id="to"></select></label>
       <label>到达方式
         <select id="arriveMode">
           <option value="">全部</option>
