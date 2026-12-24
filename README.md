@@ -4,7 +4,7 @@
 
 **先问，再算。** 出发地和目的地不足以排出一份合用的方案。时段、到达要求、终点车站、预算、换乘次数、席别、单段时长，这些选择权全部交回用户，技能只负责问对问题、把选项摆清楚，不替用户拍板。
 
-**适用于任意出发地与目的地。** 仓库里不含任何城市对的结论数据，出发地、目的地、中转站全部当场从 12306 接口取。仓库里唯一的静态数据是 `references/stations-kb.json`（12306 官网站名表生成的站—城—省索引，不含任何车次或结论）。
+**适用于任意出发地与目的地。** 仓库里不含任何城市对的结论数据，出发地、目的地、中转站全部当场从 12306 接口取。仓库里唯一的静态数据是 `references/stations-kb.json`（12306 官网站名表生成的站—城—省索引，不含任何车次或结论；不入库，首次使用由 `scripts/build_stations_kb.py` 生成）。
 
 ## 为什么写这个
 
@@ -47,7 +47,7 @@
 > **单程预算？** ① 200 以内 ② 200—400 ③ 400—700 ④ 不限
 > **最多换几次？** ① 只直达 ② 1 次 ③ 2 次 ④ 便宜就行
 
-六问答完，它把这些整理成一张约束表回读一遍，你确认之后才动手查车次。少答一项，它会再问一次，而不是自己替你定。另有按需两项：**终点是否接受同城接驳**、**锚点范围（只跑省内 / 省内＋临省）**，见 `references/intake-questions.md`。
+六问答完，它把这些整理成一张约束表回读一遍，你确认之后才动手查车次。少答一项，它会再问一次，而不是自己替它定。另有按需两项：**终点是否接受同城接驳**、**锚点范围（只跑省内 / 省内＋临省）**，见 `references/intake-questions.md`。
 
 ## 安装
 
@@ -130,11 +130,11 @@ python scripts/rail.py price --date 2027-01-07 --from 南昌 --to 上海 --train
 python scripts/rail.py stops --date 2027-01-07 --from 南昌 --to 上海 --train V1372
 ```
 
-**站表知识库**（`references/stations-kb.json`，省—市—代表站 + 省邻接）由 12306 官网首页引用的 `station_name_new_v*.js` 生成，版本号在文件名里，脚本自带 30 天校验：
+**站表知识库**（`references/stations-kb.json`，省—市—代表站 + 省邻接）由 12306 官网首页引用的 `station_name_new_v*.js` 生成，版本号在文件名里，脚本自带 30 天校验。**该文件不入本仓库**（约 98 KB，由脚本从官方文件原样生成），克隆后首次使用请先跑一次：
 
 ```bash
 python scripts/build_stations_kb.py --check   # 比对官网版本号，同版本不重建
-python scripts/build_stations_kb.py           # 版本变了才重建 KB
+python scripts/build_stations_kb.py           # 本地无 KB，或官网版本变了才重建
 ```
 
 **查询缓存**：`trains / stops / price` 的结果按（日期, 出发, 到达）缓存在 `~/.cache/12306-rail/queries/`，**7 天有效**——只管路线（时刻/经停/票价），不追余票；`--refresh` 强制重查、`--no-cache` 不读不写。
@@ -163,7 +163,7 @@ python scripts/build_official_doc.py plan.json 出行方案.docx
     ├── intake-questions.md           # 开工问卷：问什么、怎么给选项、怎么回读
     ├── 12306-api.md                  # 接口字段索引与已知坑
     ├── transfer-planning.md          # 夜车全集法与中转站推导（不含具体城市结论）
-    ├── stations-kb.json              # 站表知识库：3423 站 / 431 城市 / 32 省 + 省邻接
+    ├── stations-kb.json              # 站表知识库（build_stations_kb.py 生成，不入库）：3423 站 / 431 城市 / 32 省 + 省邻接
     └── case-nanchang-shanghai.md     # 一份跑通的样例，仅供参照
 ```
 
