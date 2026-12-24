@@ -1,0 +1,29 @@
+name: sync-patch3
+on:
+  push:
+    paths:
+      - relay.trigger
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: apply-patch
+        run: |
+          set -e
+          python3 .github/patch_v2313.py
+          sha256sum -c <<'EOF'
+          0a03e204a610a719f7ccc3e55ac4fdbc73abce36874f37ccaa117e94ffa8bae3  scripts/report_html.py
+          EOF
+      - name: commit-and-cleanup
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm -f .github/patch_v2313.py
+          git rm -f .github/workflows/sync-patch3.yml relay.trigger || true
+          git add -A
+          git commit -m "feat(filter): 增加始发站/到站下拉筛选（带条数）"
+          git push
