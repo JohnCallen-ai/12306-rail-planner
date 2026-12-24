@@ -1,0 +1,40 @@
+name: sync-v23
+on:
+  push:
+    paths:
+      - relay.trigger
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: fetch-and-verify
+        run: |
+          set -e
+          curl -fsSL -o scripts/rail.py "https://aka.doubaocdn.com/s/yA9kr1VGQV"
+          curl -fsSL -o scripts/report_html.py "https://aka.doubaocdn.com/s/0li1ahyzH2"
+          curl -fsSL -o scripts/selftest.py "https://aka.doubaocdn.com/s/946irSmY1w"
+          curl -fsSL -o SKILL.md "https://aka.doubaocdn.com/s/k69UyCpwpN"
+          curl -fsSL -o README.md "https://aka.doubaocdn.com/s/Og8DFaFOZo"
+          curl -fsSL -o references/city-coords.json "https://aka.doubaocdn.com/s/c7YvmdX0TV"
+          curl -fsSL -o "变更说明-v2.3.md" "https://aka.doubaocdn.com/s/NoHQ2ais9k"
+          sha256sum -c <<'EOF'
+          a7ee78b324e8f092536128ca3d04093348c5665b8c0c00f08e9ec14a85a33250  scripts/rail.py
+          026709e289fe092d736d44274225bacebee67022e7afe74e6c0cf874e3a4caed  scripts/report_html.py
+          43cb5d80a9ccdd4d11c16098c7d2d91d3cf83af68e5d0925a8194a9f0eb1adbb  scripts/selftest.py
+          94e3e6f6b16af114795da41db59b70c1d620e82743b9b0a9589d6a9a4c4094f7  SKILL.md
+          318d1e7d799d976a96f3ae0e52aecbe9d0709c4e17cfa2f52735048958bb11e1  README.md
+          4537a62f63deab8278235421cd3b233a739f8ace5fdf05ba24e80079ae7d36c6  references/city-coords.json
+          7f6ab505bad72489bd8d915b99a10a5815141a415921ceb760e09c342fd1837e  变更说明-v2.3.md
+          EOF
+      - name: commit-and-cleanup
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -f .github/workflows/sync-v23.yml relay.trigger
+          git add -A
+          git commit -m "feat: sync v2.3 (rail.py gateway/plan, selftest, report_html, city-coords, docs)"
+          git push
