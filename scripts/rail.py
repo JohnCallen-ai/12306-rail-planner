@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """12306 官方接口最小客户端：余票、票价、停站查询。
 
-零第三方依赖，只用标准库。所有输出为 UTF-8 文本或 JSON，便于继续加工。适用于任意城市对。
+零第三方依赖，只用标准库。所有输出为 UTF-8 文本或 JSON，便于继续加工。
 
 用法：
-    python rail.py stations --search 上海
-    python rail.py trains  --date 2027-01-08 --from 出发城市 --to 目的城市 --after 18:00
-    python rail.py trains  --date 2027-01-08 --from 出发城市 --to 目的城市 --arrive-before 08:00
-    python rail.py price   --date 2027-01-08 --from 出发城市 --to 目的城市 --train V1187
-    python rail.py stops   --date 2027-01-08 --from 出发城市 --to 目的城市 --train V1187
+    python rail.py stations --search 南昌
+    python rail.py trains  --date 2027-01-08 --from 南昌 --to 上海
+    python rail.py scan    --date 2027-01-07 --to 上海 --arrive-before 08:00 --hubs 九江,景德镇北,婺源,上饶,鹰潭
+    python rail.py price   --date 2027-01-08 --from 南昌 --to 上海 --train V1187
+    python rail.py stops   --date 2027-01-08 --from 南昌 --to 上海 --train V1187
 """
 
 from __future__ import annotations
@@ -17,7 +17,9 @@ import argparse
 import http.cookiejar
 import json
 import os
+import re
 import sys
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -28,6 +30,8 @@ UA = (
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 CACHE = Path(os.environ.get("RAIL_CACHE_DIR") or Path.home() / ".cache" / "12306-rail")
+KB_PATH = Path(__file__).resolve().parent.parent / "references" / "stations-kb.json"
+QUERY_TTL_DAYS = 7  # 时刻 / 经停 / 票价缓存有效期：只管路线合理性，不追余票；--refresh 可强制重查
 
 # 余票串中的席别索引（自 0 起）。12306 的返回体是 "|" 分隔的变长数组，索引可能随版本变化，
 # 这里只取长期稳定的高段位索引，越界即跳过。
@@ -223,6 +227,106 @@ def query_stops(
     return (payload.get("data") or {}).get("data") or []
 
 
+def _cache_path(kind: str, *parts: str) -> Path:
+    d = CACHE / "queries"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / ("_".join([kind, *parts]) + ".json")
+
+
+def cache_read(kind: str, *parts: str):
+    f = _cache_path(kind, *parts)
+    if not f.exists():
+        return None
+    try:
+        obj = json.loads(f.read_text("utf-8"))
+    except Exception:
+        return None
+    if time.time() - obj.get("ts", 0) > QUERY_TTL_DAYS * 86400:
+        return None
+    return obj
+
+
+def cache_write(kind: str, *parts: str, data) -> None:
+    obj = {"ts": time.time(), "fetched_at": time.strftime("%Y-%m-%d %H:%M"), "data": data}
+    _cache_path(kind, *parts).write_text(json.dumps(obj, ensure_ascii=False), "utf-8")
+
+
+def get_trains(client, date: str, frm_code: str, to_code: str, refresh=False, no_cache=False):
+    """返回 (原始行列表, 缓存取数时间或 None)。同一 (日期, 出发, 到达) 7 天内直接读盘。"""
+    if not no_cache and not refresh:
+        c = cache_read("trains", date, frm_code, to_code)
+        if c is not None:
+            return c["data"], c["fetched_at"]
+    rows = query_trains(client, date, frm_code, to_code)
+    if not no_cache:
+        cache_write("trains", date, frm_code, to_code, data=rows)
+    return rows, None
+
+
+def get_stops(client, date: str, train_no: str, from_code: str, to_code: str, refresh=False, no_cache=False):
+    if not no_cache and not refresh:
+        c = cache_read("stops", date, train_no, from_code, to_code)
+        if c is not None:
+            return c["data"], c["fetched_at"]
+    data = query_stops(client, date, train_no, from_code, to_code)
+    if not no_cache:
+        cache_write("stops", date, train_no, from_code, to_code, data=data)
+    return data, None
+
+
+def get_price(client, date: str, train_no: str, from_no: str, to_no: str, seat_types: str, refresh=False, no_cache=False):
+    if not no_cache and not refresh:
+        c = cache_read("price", date, train_no, from_no, to_no)
+        if c is not None:
+            return c["data"], c["fetched_at"]
+    data = query_price(client, date, train_no, from_no, to_no, seat_types)
+    if not no_cache:
+        cache_write("price", date, train_no, from_no, to_no, data=data)
+    return data, None
+
+
+def load_kb() -> dict:
+    if not KB_PATH.exists():
+        raise SystemExit("缺少站表知识库 references/stations-kb.json —— 请先运行：python scripts/build_stations_kb.py")
+    kb = json.loads(KB_PATH.read_text("utf-8"))
+    age = -1
+    try:
+        import datetime
+
+        age = (datetime.date.today() - datetime.date.fromisoformat(kb["meta"]["built_at"])).days
+    except Exception:
+        pass
+    if age > 30:
+        print(f"⚠️ 站表知识库已 {age} 天未校验（v{kb['meta']['version']}，建于 {kb['meta']['built_at']}）；"
+              f"建议运行：python scripts/build_stations_kb.py --check")
+    return kb
+
+
+def kb_hubs(kb: dict, provinces: list[str], with_neighbors: bool):
+    """省 → 该省全部城市的代表站。返回 (实际省份列表, [(省, 城市, 代表站名, 电报码)], 未知省)。"""
+    provs = list(dict.fromkeys(provinces))
+    if with_neighbors:
+        for p in list(provs):
+            for n in kb.get("adjacency", {}).get(p, []):
+                if n not in provs:
+                    provs.append(n)
+    hubs, unknown = [], []
+    for p in provs:
+        pv = kb.get("provinces", {}).get(p)
+        if not pv:
+            unknown.append(p)
+            continue
+        for city, d in pv["cities"].items():
+            hubs.append((p, city, d["rep"], d["code"]))
+    return provs, hubs, unknown
+
+
+def _join_short(items: list[str], limit: int = 24) -> str:
+    if len(items) <= limit:
+        return "、".join(items)
+    return "、".join(items[:limit]) + f" …等 {len(items)} 个"
+
+
 def print_table(rows: list[dict]) -> None:
     if not rows:
         print("（无符合条件的车次）")
@@ -244,7 +348,7 @@ def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
-    ap = argparse.ArgumentParser(description="12306 余票/票价/停站查询，适用任意城市对")
+    ap = argparse.ArgumentParser(description="12306 余票/票价/停站查询")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p1 = sub.add_parser("stations", help="按关键字查车站电报码")
@@ -261,24 +365,44 @@ def main() -> None:
     p2.add_argument("--arrive-after", dest="arrive_after", help="只看该时刻之后到达，如 20:00")
     p2.add_argument("--arrive-before", dest="arrive_before", help="只看该时刻之前到达，如 08:00；筛夜车用")
     p2.add_argument("--json", action="store_true")
+    p2.add_argument("--refresh", action="store_true", help="忽略本地缓存，强制重查 12306")
+    p2.add_argument("--no-cache", dest="no_cache", action="store_true", help="不读不写本地缓存")
 
     p3 = sub.add_parser("price", help="查指定车次票价")
     p3.add_argument("--date", required=True)
     p3.add_argument("--from", dest="frm", required=True)
     p3.add_argument("--to", required=True)
     p3.add_argument("--train", required=True)
+    p3.add_argument("--refresh", action="store_true")
+    p3.add_argument("--no-cache", dest="no_cache", action="store_true")
 
     p4 = sub.add_parser("stops", help="查指定车次经停站")
     p4.add_argument("--date", required=True)
     p4.add_argument("--from", dest="frm", required=True)
     p4.add_argument("--to", required=True)
     p4.add_argument("--train", required=True)
+    p4.add_argument("--refresh", action="store_true")
+    p4.add_argument("--no-cache", dest="no_cache", action="store_true")
+
+    p5 = sub.add_parser("scan", help="邻站轮询：对省内（或指定）城市批量扫夜车，合并去重为夜车全集")
+    p5.add_argument("--date", required=True)
+    p5.add_argument("--to", required=True)
+    p5.add_argument("--arrive-before", dest="arrive_before", required=True, help="到达上限，如 08:00")
+    p5.add_argument("--after", help="只看上客站发车在该时刻之后，如 18:00")
+    p5.add_argument("--province", help="出发省（读站表知识库取该省各市代表站），如 江西；可重复/逗号分隔")
+    p5.add_argument("--provinces", help="多个省，逗号分隔（如 江西,浙江）；与 --province 等效")
+    p5.add_argument("--with-neighbors", dest="with_neighbors", action="store_true",
+                    help="在 --province 基础上加该省邻省（约 5—10 倍查询量）")
+    p5.add_argument("--hubs", help="手工指定邻站（城市名或电报码，逗号分隔），与 --province 二选一或叠加")
+    p5.add_argument("--json", action="store_true")
+    p5.add_argument("--refresh", action="store_true")
+    p5.add_argument("--no-cache", dest="no_cache", action="store_true")
 
     args = ap.parse_args()
 
     client = Client()
     client.init()
-    stations = load_stations(client, refresh=getattr(args, "refresh", False))
+    stations = load_stations(client, refresh=(args.refresh if args.cmd == "stations" else False))
 
     if args.cmd == "stations":
         key = args.search
@@ -288,11 +412,108 @@ def main() -> None:
         print(f"\n共 {len(hits)} 条")
         return
 
+    if args.cmd == "scan":
+        code2name = {s["code"]: s["name"] for s in stations}
+        to = resolve_station(stations, args.to)
+
+        # 锚点清单：① 知识库按省取代表站 ② --hubs 手工邻站
+        hub_items: list[dict] = []  # 每项 {label, name, code}
+        scope_desc = []
+        if args.province or args.provinces:
+            kb = load_kb()
+            raw_ps = []
+            if args.province:
+                raw_ps += re.split(r"[,，]", args.province)
+            if args.provinces:
+                raw_ps += re.split(r"[,，]", args.provinces)
+            raw_ps = [p.strip() for p in raw_ps if p.strip()]
+            provs, hubs, unknown = kb_hubs(kb, raw_ps, args.with_neighbors)
+            if unknown:
+                print("⚠️ 知识库里没有这些省：" + "、".join(unknown))
+            for p, city, rep, code in hubs:
+                hub_items.append({"label": f"{p}/{city}", "name": rep, "code": code})
+            scope_desc.append("知识库省份：" + "、".join(provs) + f"（{len(hub_items)} 个城市代表站）")
+        if args.hubs:
+            for h in [x.strip() for x in args.hubs.replace("，", ",").split(",") if x.strip()]:
+                try:
+                    st = resolve_station(stations, h)
+                    hub_items.append({"label": "", "name": st["name"], "code": st["code"]})
+                except SystemExit as e:
+                    hub_items.append({"label": "", "name": h, "code": None, "err": str(e).splitlines()[0]})
+            scope_desc.append(f"手工邻站 {len([h for h in args.hubs.split(',') if h.strip()])} 个")
+        if not hub_items:
+            raise SystemExit("scan 需要 --province 江西（推荐）或 --hubs 邻站1,邻站2")
+        # 去重（同城异站可能指向同一电报码）
+        uniq, seen_codes = [], set()
+        for it in hub_items:
+            if it.get("code") and it["code"] in seen_codes:
+                continue
+            seen_codes.add(it.get("code"))
+            uniq.append(it)
+        hub_items = uniq
+
+        seen: dict[tuple[str, str], dict] = {}
+        empty: list[str] = []
+        failed: list[str] = []
+        covered: list[str] = []
+        cache_hits = 0
+        for it in hub_items:
+            if it.get("err"):
+                failed.append(f"{it['name']}（{it['err']}）")
+                continue
+            hub = {"name": it["name"], "code": it["code"]}
+            covered.append(it["label"] or hub["name"])
+            try:
+                raw, cached_at = get_trains(client, args.date, hub["code"], to["code"],
+                                            refresh=args.refresh, no_cache=args.no_cache)
+                if cached_at:
+                    cache_hits += 1
+            except SystemExit as e:
+                failed.append(f"{it['label'] or it['name']}（{str(e).splitlines()[0]}）")
+                continue
+            hits = 0
+            for r in raw:
+                row = parse_row(r, code2name)
+                if not row["arrive"] or row["arrive"] > args.arrive_before:
+                    continue
+                if args.after and row["depart"] < args.after:
+                    continue
+                # 停售/未开行（时刻为 24:00、历时 99:59）不进全集
+                if row["arrive"] == "24:00" or row["duration"] == "99:59":
+                    continue
+                key = (row["train"], row["from_station"])
+                if key not in seen:
+                    seen[key] = row
+                    hits += 1
+            if hits == 0:
+                empty.append(it["label"] or hub["name"])
+        rows = sorted(seen.values(), key=lambda r: (r["train"], r["depart"]))
+        trains = sorted({r["train"] for r in rows})
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        else:
+            print_table(rows)
+            print(f"\n夜车全集：{len(trains)} 趟车次 / {len(rows)} 条上客记录  "
+                  f"{args.date}  → {to['name']}({to['code']})  到达 ≤ {args.arrive_before}")
+            if scope_desc:
+                print("扫描范围：" + "；".join(scope_desc))
+            print("覆盖邻站：" + _join_short(covered))
+            if empty:
+                print("无符合车次的邻站：" + _join_short(empty))
+            if failed:
+                print("未能查询的邻站：" + _join_short(failed))
+            if cache_hits:
+                print(f"（{cache_hits}/{len(hub_items)} 个锚点读自本地缓存，{QUERY_TTL_DAYS} 天内有效；--refresh 可强制重查）")
+        return
+
     frm = resolve_station(stations, args.frm)
     to = resolve_station(stations, args.to)
     code2name = {s["code"]: s["name"] for s in stations}
 
-    rows = [parse_row(r, code2name) for r in query_trains(client, args.date, frm["code"], to["code"])]
+    raw_rows, cached_at = get_trains(client, args.date, frm["code"], to["code"],
+                                     refresh=getattr(args, "refresh", False),
+                                     no_cache=getattr(args, "no_cache", False))
+    rows = [parse_row(r, code2name) for r in raw_rows]
 
     wanted = [t.strip().upper() for t in args.train.split(",")] if getattr(args, "train", None) else None
 
@@ -317,9 +538,12 @@ def main() -> None:
         else:
             print_table(rows)
             print(f"\n共 {len(rows)} 趟  {args.date}  {frm['name']}({frm['code']}) → {to['name']}({to['code']})")
+            if cached_at:
+                print(f"（读自本地缓存：{cached_at} 取，{QUERY_TTL_DAYS} 天内有效；余票为当时值，--refresh 可强制重查）")
     elif args.cmd == "price":
         for r in rows:
-            data = query_price(client, args.date, r["train_no"], r["from_no"], r["to_no"], r["seat_types"])
+            data, _ = get_price(client, args.date, r["train_no"], r["from_no"], r["to_no"], r["seat_types"],
+                                refresh=getattr(args, "refresh", False), no_cache=getattr(args, "no_cache", False))
             keys = {
                 "A9": "商务座",
                 "M": "一等座",
@@ -338,7 +562,12 @@ def main() -> None:
                 for item in data["OT"]:
                     print(f"  {item.get('type')}\t{item.get('price')}")
     else:
-        stops = query_stops(client, args.date, rows[0]["train_no"], frm["code"], to["code"]) if rows else []
+        if rows:
+            stops, stop_cached = get_stops(client, args.date, rows[0]["train_no"], frm["code"], to["code"],
+                                            refresh=getattr(args, "refresh", False),
+                                            no_cache=getattr(args, "no_cache", False))
+        else:
+            stops, stop_cached = [], None
         if not stops:
             print("（无停站数据）")
         for s in stops:
@@ -347,6 +576,8 @@ def main() -> None:
                 f"到 {s.get('arrive_time', '--'):<8}开 {s.get('start_time', '--'):<8}"
                 f"停 {s.get('stopover_time', '--')}"
             )
+        if stop_cached:
+            print(f"（读自本地缓存：{stop_cached} 取）")
 
 
 if __name__ == "__main__":
