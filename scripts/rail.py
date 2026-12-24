@@ -19,9 +19,11 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 BASE = "https://kyfw.12306.cn"
@@ -32,6 +34,8 @@ UA = (
 CACHE = Path(os.environ.get("RAIL_CACHE_DIR") or Path.home() / ".cache" / "12306-rail")
 KB_PATH = Path(__file__).resolve().parent.parent / "references" / "stations-kb.json"
 QUERY_TTL_DAYS = 7  # 时刻 / 经停 / 票价缓存有效期：只管路线合理性，不追余票；--refresh 可强制重查
+_CACHE_LOCK = threading.RLock()
+_TLS = threading.local()
 
 # 余票串中的席别索引（自 0 起）。12306 的返回体是 "|" 分隔的变长数组，索引可能随版本变化，
 # 这里只取长期稳定的高段位索引，越界即跳过。
@@ -235,20 +239,51 @@ def _cache_path(kind: str, *parts: str) -> Path:
 
 def cache_read(kind: str, *parts: str):
     f = _cache_path(kind, *parts)
-    if not f.exists():
-        return None
-    try:
-        obj = json.loads(f.read_text("utf-8"))
-    except Exception:
-        return None
+    with _CACHE_LOCK:
+        if not f.exists():
+            return None
+        try:
+            obj = json.loads(f.read_text("utf-8"))
+        except Exception:
+            return None
     if time.time() - obj.get("ts", 0) > QUERY_TTL_DAYS * 86400:
         return None
     return obj
 
 
 def cache_write(kind: str, *parts: str, data) -> None:
+    """原子写：并发查询同一 key 时不会留下半截 JSON。"""
     obj = {"ts": time.time(), "fetched_at": time.strftime("%Y-%m-%d %H:%M"), "data": data}
-    _cache_path(kind, *parts).write_text(json.dumps(obj, ensure_ascii=False), "utf-8")
+    f = _cache_path(kind, *parts)
+    tmp = f.with_name(f.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
+    with _CACHE_LOCK:
+        tmp.write_text(json.dumps(obj, ensure_ascii=False), "utf-8")
+        os.replace(tmp, f)
+
+
+def thread_client() -> Client:
+    """每个工作线程独立会话；12306 的 CookieJar 不是线程安全的。"""
+    c = getattr(_TLS, "client", None)
+    if c is None:
+        c = Client()
+        c.init()
+        _TLS.client = c
+    return c
+
+
+def parallel_map(fn, items: list, workers: int = 1) -> list:
+    """保序并行 map，返回 [(True, value) | (False, exc)]；workers<=1 时走串行。"""
+    def safe(it):
+        try:
+            return True, fn(it)
+        except (Exception, SystemExit) as e:  # SystemExit 是 BaseException，需显式接住
+            return False, e
+
+    if workers <= 1 or len(items) <= 1:
+        return [safe(it) for it in items]
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = [ex.submit(safe, it) for it in items]
+        return [f.result() for f in futs]
 
 
 def get_trains(client, date: str, frm_code: str, to_code: str, refresh=False, no_cache=False):
@@ -257,6 +292,7 @@ def get_trains(client, date: str, frm_code: str, to_code: str, refresh=False, no
         c = cache_read("trains", date, frm_code, to_code)
         if c is not None:
             return c["data"], c["fetched_at"]
+    client = client or thread_client()
     rows = query_trains(client, date, frm_code, to_code)
     if not no_cache:
         cache_write("trains", date, frm_code, to_code, data=rows)
@@ -268,6 +304,7 @@ def get_stops(client, date: str, train_no: str, from_code: str, to_code: str, re
         c = cache_read("stops", date, train_no, from_code, to_code)
         if c is not None:
             return c["data"], c["fetched_at"]
+    client = client or thread_client()
     data = query_stops(client, date, train_no, from_code, to_code)
     if not no_cache:
         cache_write("stops", date, train_no, from_code, to_code, data=data)
@@ -279,6 +316,7 @@ def get_price(client, date: str, train_no: str, from_no: str, to_no: str, seat_t
         c = cache_read("price", date, train_no, from_no, to_no)
         if c is not None:
             return c["data"], c["fetched_at"]
+    client = client or thread_client()
     data = query_price(client, date, train_no, from_no, to_no, seat_types)
     if not no_cache:
         cache_write("price", date, train_no, from_no, to_no, data=data)
@@ -593,6 +631,7 @@ def main() -> None:
     p5.add_argument("--json", action="store_true")
     p5.add_argument("--refresh", action="store_true")
     p5.add_argument("--no-cache", dest="no_cache", action="store_true")
+    p5.add_argument("--workers", type=int, default=4, help="并发取数线程数，默认 4；被风控时降到 1-2")
 
     p6 = sub.add_parser("gateway", help="收口站倒推（综合方案，默认）：直达兜底→收口站表G→收口站查→stops展开上客站→前段可达→到达端最后一公里→多跳链路")
     p6.add_argument("--date", required=True)
@@ -610,6 +649,7 @@ def main() -> None:
     p6.add_argument("--json", action="store_true")
     p6.add_argument("--refresh", action="store_true")
     p6.add_argument("--no-cache", dest="no_cache", action="store_true")
+    p6.add_argument("--workers", type=int, default=4, help="并发取数线程数，默认 4；被风控时降到 1-2")
 
     p7 = sub.add_parser("plan", help="读 gateway 结果 → 算价格/席别 → 绕路判定 → 分组+★优选（全量不删）")
     p7.add_argument("--gateway", help="gateway 结果 JSON 路径；缺省按 --date/--to 自动找缓存")
@@ -687,20 +727,29 @@ def main() -> None:
         failed: list[str] = []
         covered: list[str] = []
         cache_hits = 0
-        for it in hub_items:
+        # 先并发取数（保序回填），再按原顺序解析，保证结果与串行一致。
+        work_idx = [i for i, it in enumerate(hub_items) if not it.get("err")]
+        work_items = [hub_items[i] for i in work_idx]
+        fetched = parallel_map(
+            lambda it: get_trains(None, args.date, it["code"], to["code"],
+                                  refresh=args.refresh, no_cache=args.no_cache),
+            work_items, args.workers,
+        )
+        got = {i: r for i, r in zip(work_idx, fetched)}
+        for i, it in enumerate(hub_items):
             if it.get("err"):
                 failed.append(f"{it['name']}（{it['err']}）")
                 continue
             hub = {"name": it["name"], "code": it["code"]}
             covered.append(it["label"] or hub["name"])
-            try:
-                raw, cached_at = get_trains(client, args.date, hub["code"], to["code"],
-                                            refresh=args.refresh, no_cache=args.no_cache)
-                if cached_at:
-                    cache_hits += 1
-            except SystemExit as e:
-                failed.append(f"{it['label'] or it['name']}（{str(e).splitlines()[0]}）")
+            ok, val = got[i]
+            if not ok:
+                msg = str(val).splitlines()[0] if str(val) else "查询失败"
+                failed.append(f"{it['label'] or it['name']}（{msg}）")
                 continue
+            raw, cached_at = val
+            if cached_at:
+                cache_hits += 1
             hits = 0
             for r in raw:
                 row = parse_row(r, code2name)
@@ -796,21 +845,28 @@ def main() -> None:
         ups: dict[str, set] = {}
         healed: list[str] = []
         queue = list(g_names)
+        failed_stops: list[str] = []
         for _rd in range(3):
             new_hits: dict[str, dict] = {}
+            q_codes = [nm for nm in queue if name2code.get(nm)]
+            q_res = parallel_map(
+                lambda nm: get_trains(None, args.date, name2code[nm], to["code"],
+                                      refresh=args.refresh, no_cache=args.no_cache),
+                q_codes, args.workers,
+            )
+            q_map = dict(zip(q_codes, q_res))
             for nm in queue:
                 code = name2code.get(nm)
                 if not code:
                     if nm in g_names:
                         fail_g.append(nm)
                     continue
-                try:
-                    raw2, _ = get_trains(client, args.date, code, to["code"],
-                                         refresh=args.refresh, no_cache=args.no_cache)
-                except SystemExit:
+                ok, val = q_map[nm]
+                if not ok:
                     if nm in g_names:
                         fail_g.append(nm)
                     continue
+                raw2, _ = val
                 for x in (parse_row(r, code2name) for r in raw2):
                     if not valid_row(x) or not qual(x):
                         continue
@@ -822,9 +878,17 @@ def main() -> None:
                 break
             hit_rows.update(new_hits)
             next_q: list[str] = []
-            for t, x in new_hits.items():
-                st, _ = get_stops(client, args.date, x["train_no"], x["from_code"], x["to_code"],
-                                  refresh=args.refresh, no_cache=args.no_cache)
+            train_items = list(new_hits.items())
+            stop_res = parallel_map(
+                lambda tx: get_stops(None, args.date, tx[1]["train_no"], tx[1]["from_code"], tx[1]["to_code"],
+                                     refresh=args.refresh, no_cache=args.no_cache),
+                train_items, args.workers,
+            )
+            for (t, x), (ok, val) in zip(train_items, stop_res):
+                if not ok:
+                    failed_stops.append(t)
+                    continue
+                st, _ = val
                 hit_stops[t] = st
                 names = [s.get("station_name") for s in st]
                 for nm in names[:-1]:
@@ -882,17 +946,18 @@ def main() -> None:
             if not srcs:
                 break
 
-        # 5) 前段可达：出发城市 → 上客站
+        # 5) 前段可达：出发城市 → 上客站（按上客站保序并发）
         front: dict[str, list] = {}
-        for nm in ([] if args.skip_front else ups):
-            code = name2code.get(nm)
-            if not code:
+        f_names = [nm for nm in ([] if args.skip_front else ups) if name2code.get(nm)]
+        f_res = parallel_map(
+            lambda nm: get_trains(None, args.date, frm["code"], name2code[nm],
+                                  refresh=args.refresh, no_cache=args.no_cache),
+            f_names, args.workers,
+        )
+        for nm, (ok, val) in zip(f_names, f_res):
+            if not ok:
                 continue
-            try:
-                raw3, _ = get_trains(client, args.date, frm["code"], code,
-                                     refresh=args.refresh, no_cache=args.no_cache)
-            except SystemExit:
-                continue
+            raw3, _ = val
             rs = [parse_row(r, code2name) for r in raw3]
             rs = [r for r in rs if valid_row(r)]
             if args.after:
@@ -1005,7 +1070,8 @@ def main() -> None:
                       "conn_rows": len(conn_rows), "ups": len(ups), "front": len(front),
                       "edges": len(edges), "chains": len(chains), "chains_by_transfers": by_tr,
                       "by_transfers": {str(k): v for k, v in by_tr.items()},
-                      "truncated": truncated, "healed": healed, "fail_g": fail_g},
+                      "truncated": truncated, "healed": healed, "fail_g": fail_g,
+                      "fail_stops": failed_stops},
             "coverage": coverage,
             "G": g_names + healed,
             "direct": direct,

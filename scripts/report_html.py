@@ -216,6 +216,14 @@ function pass(p, opt){
 }
 function sortFn(a,b){
   const nn = x=>x._night?x._night.dep_abs:9e9;
+  const val = x=>(x._dur!=null && x.total!=null) ? x._dur*x.total : null;  // 性价比值：全程耗时(分钟)×合计票价，越小越好
+  if(state.sort==='value'){
+    const va=val(a), vb=val(b);
+    if(va==null && vb==null) return a.arrive-b.arrive || (a.total||9e9)-(b.total||9e9);
+    if(va==null) return 1;
+    if(vb==null) return -1;
+    return va-vb || a.arrive-b.arrive || (a.total||9e9)-(b.total||9e9);
+  }
   if(state.sort==='star'){
     if(!!b.star - !!a.star) return (!!b.star - !!a.star);
     const go = {A:1,B:2,C:3,'直达':0,D:9};
@@ -260,6 +268,8 @@ function tagsHtml(p){
   return t.join('');
 }
 function priceText(p){ return p.total==null ? '—' : (Math.round(p.total*10)/10).toString(); }
+function valueScore(p){ return (p._dur!=null && p.total!=null) ? p._dur*p.total : null; }
+function valueText(p){ return valueScore(p)==null ? '—' : Math.round(p._dur/60*p.total).toString(); }
 function depCell(p){
   const f = p.legs[0]||{};
   const plus = (f.dep_abs>=1440)?'<span class="plus">+1</span>':'';
@@ -288,7 +298,7 @@ function detailHtml(p){
   if(p.group==='D' && p.reason) extra.push(p.reason);
   return `<tr class="detail"><td colspan="9">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-      <div><b>方案 #${p._i+1}</b> <span class="muted">· ${esc((p.legs[0]||{}).dep||'')} 出发 · 到达 ${esc(p.arrive_str)} · ${p.transfers} 次换乘 · 合计 ${priceText(p)} 元 · 全程 ${p._dur!=null?fmtWait(p._dur):'—'} · 最长等待 ${fmtWait(p.max_wait)||'—'}</span> ${tagsHtml(p)}</div>
+      <div><b>方案 #${p._i+1}</b> <span class="muted">· ${esc((p.legs[0]||{}).dep||'')} 出发 · 到达 ${esc(p.arrive_str)} · ${p.transfers} 次换乘 · 合计 ${priceText(p)} 元 · 全程 ${p._dur!=null?fmtWait(p._dur):'—'} · 最长等待 ${fmtWait(p.max_wait)||'—'} · 性价比值 ${valueText(p)} 元·时（越小越好）</span> ${tagsHtml(p)}</div>
       <button onclick="window.__copy(${p._i})">复制方案文本</button>
     </div>
     <table style="margin-top:6px"><thead><tr><th>段</th><th>车次</th><th>上车站</th><th>开</th><th>下车站</th><th>到</th><th>席别</th><th>票价</th><th>余票</th><th>衔接</th></tr></thead><tbody>${rows}</tbody></table>
@@ -572,6 +582,7 @@ def build_html(data: dict, plan_path: Path) -> str:
           <option value="nightDesc">夜车发车最晚</option>
           <option value="dur">总耗时最短</option>
           <option value="price">总价最低</option>
+          <option value="value">性价比最高（耗时×价格）</option>
           <option value="wait">最长等待最短</option>
           <option value="transfers">换乘最少</option>
         </select>
@@ -597,7 +608,8 @@ def build_html(data: dict, plan_path: Path) -> str:
   <div class="legend">说明：★＝组内优选（满足预算+卧铺 → 无无票段 → 到达早 → 换乘少 → 等待短 → 总价低，每组前几条）。
   A＝1 次换乘；B＝2 次（含到达端同城接驳，如 上海松江→上海南）；C＝3 次；D＝绕路（走廊投影 t&lt;容差，默认折叠不显示，勾选可看）。
   时间口径：首段出发＝你上第一趟车的时刻；夜车发车＝过夜主段发车时刻（次日凌晨发车标 +1）；到达不晚于＝当日到 ≤ 该时刻，或跨日到 ≤ 次日该时刻。
-  “·无票”＝该段区间席别无余票（仍可候补）；“超预算”只打标不删除。</div>
+  “·无票”＝该段区间席别无余票（仍可候补）；“超预算”只打标不删除。
+  性价比最高＝排序按「全程耗时(小时)×合计票价(元)」从小到大排，数值越小性价比越高；票价未取到的方案排最后。</div>
 </div>
 <div id="toast" style="position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:#111;color:#fff;padding:6px 14px;border-radius:8px;opacity:0;transition:opacity .2s;pointer-events:none;font-size:13px"></div>
 <script>window.__PLAN__ = {payload};</script>

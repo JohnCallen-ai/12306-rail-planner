@@ -186,6 +186,128 @@ def test_report_filter_rules():
     print("PASS 6 筛选器时间口径（首段/夜车出发窗口、到达按日判断）")
 
 
+def test_trip_merge_invariants():
+    """车次归并：同车多枢纽合并为一个车次对象，segments 不丢、重复项幂等、站索引可直接复用。"""
+    import trip_fetch as tf
+    rows = [
+        {"train": "T1", "train_no": "N1", "from_station": "甲", "from_code": "A", "to_station": "终", "to_code": "Z",
+         "depart": "08:00", "arrive": "09:00", "from_no": "01", "to_no": "05", "duration": "01:00",
+         "seat_types": "O", "seats": {"二等座": "有"}},
+        {"train": "T1", "train_no": "N1", "from_station": "乙", "from_code": "B", "to_station": "终", "to_code": "Z",
+         "depart": "08:30", "arrive": "09:00", "from_no": "02", "to_no": "05", "duration": "00:30",
+         "seat_types": "O", "seats": {"二等座": "有"}},
+        {"train": "T1", "train_no": "N1", "from_station": "甲", "from_code": "A", "to_station": "终", "to_code": "Z",
+         "depart": "08:00", "arrive": "09:00", "from_no": "01", "to_no": "05", "duration": "01:00",
+         "seat_types": "O", "seats": {"二等座": "有"}},
+        {"train": "T2", "train_no": "N2", "from_station": "甲", "from_code": "A", "to_station": "终", "to_code": "Z",
+         "depart": "10:00", "arrive": "11:00", "from_no": "01", "to_no": "03", "duration": "01:00",
+         "seat_types": "O", "seats": {"二等座": "有"}},
+    ]
+    trips = tf.merge_hub_rows(rows)
+    assert len(trips) == 2 and set(trips["N1"]["hubs"]) == {"甲", "乙"}
+    assert len(trips["N1"]["segments"]) == 2          # 同车不同枢纽时刻都保留，重复记录只留一条
+    idx = tf.build_index(trips)
+    assert [x["train"] for x in idx["甲"]] == ["T1", "T2"]
+    assert [x["train"] for x in idx["乙"]] == ["T1"]
+    assert trips == tf.merge_hub_rows(rows)           # 幂等
+    print("PASS 7 车次归并：多枢纽合并、segments 不丢、重复幂等、站索引可复用")
+
+
+def test_station_board_dedupe_and_emu():
+    """车站表：必须先筛当日开行再去重，不能用停运记录覆盖当日开行；动车按车型判定。"""
+    import station_fetch as sf
+    rows = [
+        # 同一 trainIndex 的停运记录排在前面，当日开行记录排在后面
+        {"trainIndex": 1, "trainNumber": "K1", "stationName": "甲", "arrivalTime": "09:00",
+         "departureTime": "09:05", "beginStationName": "A", "endStationName": "B", "outOfDateFlag": 2},
+        {"trainIndex": 1, "trainNumber": "K1", "stationName": "甲", "arrivalTime": "09:00",
+         "departureTime": "09:05", "beginStationName": "A", "endStationName": "B", "outOfDateFlag": 0},
+        # 重复的当日开行行（同 trainIndex）只留一条
+        {"trainIndex": 1, "trainNumber": "K1", "stationName": "甲", "arrivalTime": "09:00",
+         "departureTime": "09:05", "beginStationName": "A", "endStationName": "B", "outOfDateFlag": 0},
+        # 同车次同站同时刻但不同 trainIndex：不同交路，保留
+        {"trainIndex": 2, "trainNumber": "K1", "stationName": "甲", "arrivalTime": "09:00",
+         "departureTime": "09:05", "beginStationName": "A", "endStationName": "B", "outOfDateFlag": 0},
+        {"trainIndex": 3, "trainNumber": "K2", "stationName": "甲", "arrivalTime": "10:00",
+         "departureTime": "10:05", "beginStationName": "A", "endStationName": "B", "outOfDateFlag": 3},
+    ]
+    run = sf.filter_running_rows(rows)
+    assert len(run) == 2 and {r["trainIndex"] for r in run} == {1, 2}, run
+    assert all(r["outOfDateFlag"] == 0 for r in run)
+
+    assert sf.is_emu({"train_type": "高速", "cr_type": 0}) is True       # 2026 新编号：K/T/X 也可能是高速
+    assert sf.is_emu({"train_type": "高速动车", "cr_type": 0}) is True
+    assert sf.is_emu({"train_type": "动车", "cr_type": 0}) is True
+    assert sf.is_emu({"train_type": "市域", "cr_type": 0}) is False
+    assert sf.is_emu({"train_type": "新空调特快", "cr_type": 1}) is False
+    print("PASS 8 车站表：先筛开行再去重、不同 trainIndex 保留、动车按车型判定")
+
+
+def test_station_route_parse():
+    """经停解析：跨零点按日累加；同名站按到发时刻消歧。"""
+    import station_fetch as sf
+    raw = [
+        {"stationName": "甲", "arrivalTime": None, "departureTime": "23:40"},
+        {"stationName": "乙", "arrivalTime": "23:55", "departureTime": "00:05"},
+        {"stationName": "丙", "arrivalTime": "06:10", "departureTime": None},
+    ]
+    stops = sf.parse_route(raw)
+    assert stops[0]["dep_abs"] == 23 * 60 + 40
+    assert stops[1]["arr_abs"] == 23 * 60 + 55 and stops[1]["dep_abs"] == 24 * 60 + 5
+    assert stops[2]["arr_abs"] == 24 * 60 + 6 * 60 + 10
+    hit = sf._stop_match(stops, "乙", "00:05", "depart")
+    assert hit and hit[0] == 1
+    assert sf._stop_match(stops, "不存在", None, "arrive") is None
+    print("PASS 9 经停解析：跨零点日序、同名站按时刻消歧")
+
+
+def test_one_transfer_join_invariants():
+    """一次换乘拼接：等待 >= margin、到达 <= deadline、不坐同一趟车、不重复候选。"""
+    import station_fetch as sf
+    first_by_hub = {
+        "枢纽": [
+            {"first_train": "A1", "first_station_train": "A1", "first_from": "甲",
+             "first_depart": "08:00", "first_depart_abs": 480,
+             "first_arrive": "09:00", "first_arrive_abs": 540, "hub": "枢纽",
+             "first_origin": "甲", "first_terminal": "乙", "first_train_type": "高速", "first_cr_type": 0},
+            {"first_train": "A2", "first_station_train": "A2", "first_from": "甲",
+             "first_depart": "08:10", "first_depart_abs": 490,
+             "first_arrive": "09:20", "first_arrive_abs": 560, "hub": "枢纽",
+             "first_origin": "甲", "first_terminal": "乙", "first_train_type": "高速", "first_cr_type": 0},
+        ]
+    }
+    second_by_hub = {
+        "枢纽": [
+            {"second_train": "B1", "second_station_train": "B1", "second_from": "枢纽",
+             "second_depart": "09:20", "second_depart_abs": 560, "second_to": "终",
+             "second_arrive": "11:00", "second_arrive_abs": 660, "second_dest_day": 0,
+             "second_origin": "枢纽", "second_terminal": "终", "second_train_type": "高速", "second_cr_type": 0},
+            {"second_train": "A1", "second_station_train": "A1", "second_from": "枢纽",
+             "second_depart": "09:40", "second_depart_abs": 580, "second_to": "终",
+             "second_arrive": "11:20", "second_arrive_abs": 680, "second_dest_day": 0,
+             "second_origin": "枢纽", "second_terminal": "终", "second_train_type": "高速", "second_cr_type": 0},
+            {"second_train": "B2", "second_station_train": "B2", "second_from": "枢纽",
+             "second_depart": "09:55", "second_depart_abs": 595, "second_to": "终",
+             "second_arrive": "11:50", "second_arrive_abs": 710, "second_dest_day": 0,
+             "second_origin": "枢纽", "second_terminal": "终", "second_train_type": "高速", "second_cr_type": 0},
+        ]
+    }
+    got = sf.join_one_transfer(first_by_hub, second_by_hub, margin=30, deadline_abs=720)
+    pairs = {(c["first"]["first_train"], c["second"]["second_train"]) for c in got["candidates"]}
+    # A1 到 09:00 → 只能接 09:40/09:55（09:20 等待仅 20 分，不够 30）
+    assert ("A1", "B1") not in pairs, pairs
+    assert ("A1", "A1") not in pairs, "不能同车换乘"
+    assert ("A1", "B2") in pairs, pairs
+    # A2 到 09:20 → 接 09:55（等待 35 分）；B1 09:20 等待 0 分，不应出现
+    assert ("A2", "B2") in pairs, pairs
+    assert ("A2", "B1") not in pairs, pairs
+    # 候选唯一
+    keys = [(c["first"]["first_train"], c["hub"], c["second"]["second_train"],
+             c["second"]["second_to"], c["second"]["second_arrive_abs"]) for c in got["candidates"]]
+    assert len(keys) == len(set(keys))
+    print("PASS 10 一次换乘拼接：等待余量、到达时限、禁止同车、候选去重")
+
+
 if __name__ == "__main__":
     test_last_mile()
     test_monotonic()
@@ -193,4 +315,8 @@ if __name__ == "__main__":
     test_detour()
     test_misc()
     test_report_filter_rules()
+    test_trip_merge_invariants()
+    test_station_board_dedupe_and_emu()
+    test_station_route_parse()
+    test_one_transfer_join_invariants()
     print("\n全部通过（离线自测，不依赖 12306，不写死任何真实城市答案）")
