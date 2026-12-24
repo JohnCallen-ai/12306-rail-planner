@@ -142,7 +142,7 @@ def test_detour():
     mid = (O[0] + dx * 0.5, O[1] + dy * 0.5)
     beyond = (O[0] + dx * 1.2, O[1] + dy * 1.2)
     assert rail.corridor_t(O, D, behind) < -0.05
-    assert rail.corridor_t(O, D, mid) - 0.5 < 1e-6
+    assert abs(rail.corridor_t(O, D, mid) - 0.5) < 1e-6
     assert rail.corridor_t(O, D, beyond) > 1
     # 容差：微微偏后（t=-0.02）不应判绕路（容差 -0.05）
     slight = (O[0] - dx * 0.02, O[1] - dy * 0.02)

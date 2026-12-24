@@ -364,6 +364,182 @@ def kb_city_stations(kb: dict, name: str) -> list[str]:
     return [name]
 
 
+# ---------------------------------------------------------------------------
+# v2.3：时间轴 / 多跳链 / 先验坐标（绕路判定）
+# ---------------------------------------------------------------------------
+COORDS_PATH = Path(__file__).resolve().parent.parent / "references" / "city-coords.json"
+SEAT_LABELS = {
+    "A9": "商务座", "M": "一等座", "O": "二等座", "A4": "软卧", "A3": "硬卧",
+    "AI": "一等卧", "AJ": "二等卧", "A1": "硬座", "WZ": "无座", "A6": "高级软卧",
+}
+SLEEPER_LABELS = ("高级软卧", "软卧", "一等卧", "硬卧", "二等卧", "动卧")
+# 票价接口的动卧叫法（一等卧/二等卧）与余票串里的叫法（软卧/硬卧/动卧）对应关系
+SEAT_ALIASES = {
+    "一等卧": ("一等卧", "软卧", "动卧"),
+    "二等卧": ("二等卧", "硬卧"),
+    "软卧": ("软卧", "动卧", "一等卧"),
+    "硬卧": ("硬卧", "二等卧"),
+}
+
+
+def seat_avail(seats: dict, label: str | None):
+    """某席别是否有余票：True 有 / False 无 / None 余票串里没这个席别（未知）。"""
+    if not label:
+        return None
+    for k in SEAT_ALIASES.get(label, (label,)):
+        if k in seats:
+            return seats[k] not in (None, "", "—", "无", "0", "*")
+    return None
+
+
+def hm(t: str | None) -> int | None:
+    """'HH:MM' → 当日分钟数。"""
+    if not t:
+        return None
+    try:
+        h, m = t.split(":")[:2]
+        return int(h) * 60 + int(m)
+    except Exception:
+        return None
+
+
+def fmt_min(x: int) -> str:
+    x %= 1440
+    return f"{x // 60:02d}:{x % 60:02d}"
+
+
+def load_coords() -> dict:
+    if not COORDS_PATH.exists():
+        return {"coords": {}}
+    try:
+        return json.loads(COORDS_PATH.read_text("utf-8"))
+    except Exception:
+        return {"coords": {}}
+
+
+def kb_station_index(kb: dict) -> dict:
+    """站名 → {prov, city}。"""
+    m: dict[str, dict] = {}
+    for prov, v in kb.get("provinces", {}).items():
+        for city, cv in v.get("cities", {}).items():
+            for nm, _c in cv.get("stations", []):
+                m.setdefault(nm, {"prov": prov, "city": city})
+    return m
+
+
+def corridor_t(origin_lnglat, dest_lnglat, p_lnglat) -> float | None:
+    """走廊投影：t=(P-O)·(D-O)/|D-O|²。t<0 在起点身后（折返），t>1 越过终点。"""
+    try:
+        ox, oy = origin_lnglat
+        dx, dy = dest_lnglat[0] - ox, dest_lnglat[1] - oy
+        den = dx * dx + dy * dy
+        if den <= 0:
+            return None
+        return ((p_lnglat[0] - ox) * dx + (p_lnglat[1] - oy) * dy) / den
+    except Exception:
+        return None
+
+
+def _seq_minutes(stops: list[dict]) -> list:
+    """经停表 → [(到达(自始发起累计分钟), 开车累计分钟)]，处理跨零点。"""
+    res: list = []
+    off = 0
+    last = -1
+    for s in stops:
+        a = s.get("arrive_time") or ""
+        d = s.get("start_time") or ""
+        ta = hm(a) if a else None
+        td = hm(d) if d else None
+        if ta is None:
+            ta = td
+        if td is None:
+            td = ta
+        if ta is None:
+            res.append(None)
+            continue
+        while ta + off < last:
+            off += 1440
+        if td + off < ta + off:
+            td += 1440
+        last = max(ta + off, td + off)
+        res.append((ta + off, td + off))
+    return res
+
+
+def enumerate_chains(edges: list[dict], start_stations: set[str], accept: set[str],
+                     after_min: int, deadline: int, margin: int,
+                     max_transfers: int, cap: int = 20000,
+                     same_day_max: int = 0) -> tuple[list[list[dict]], bool]:
+    """在带时间（分钟，day0 00:00 起算）的有向边集上枚举 起点→accept 的所有时间可行链。
+
+    纯函数、不联网：可用合成小图做回归测试。
+    返回 (chains, truncated)。每条链 = 边列表；换乘次数 = len(chain)-1。
+    """
+    by_from: dict[str, list[dict]] = {}
+    for e in edges:
+        by_from.setdefault(e["from_st"], []).append(e)
+    for lst in by_from.values():
+        lst.sort(key=lambda e: e["dep_abs"])
+    results: list[list[dict]] = []
+    max_legs = max_transfers + 1
+    truncated = False
+
+    def dfs(node: str, ready: int, legs: list[dict], visited: set[str]) -> None:
+        nonlocal truncated
+        if len(legs) >= 1 and node in accept:
+            # 到达规则：跨日到达按 deadline（次日 arrive-before）；当日到达必须在 same_day_max 之前
+            a = legs[-1]["arr_abs"]
+            if not (a >= 1440 or a <= same_day_max):
+                return
+            results.append(list(legs))
+            if len(results) >= cap:
+                truncated = True
+            return
+        if len(legs) >= max_legs or truncated:
+            return
+        for e in by_from.get(node, []):
+            if e["dep_abs"] < ready:
+                continue
+            if e["arr_abs"] > deadline:
+                continue
+            nxt = e["to_st"]
+            if nxt in visited:
+                continue
+            visited.add(nxt)
+            legs.append(e)
+            dfs(nxt, e["arr_abs"] + margin, legs, visited)
+            legs.pop()
+            visited.remove(nxt)
+            if truncated:
+                return
+
+    for s in sorted(start_stations):
+        dfs(s, after_min, [], {s})
+        if truncated:
+            break
+    return results, truncated
+
+
+def make_edge(row: dict, from_st: str, dep_abs: int, arr_abs: int, src: str,
+              from_no: str | None = None, to_no: str | None = None) -> dict:
+    return {
+        "train": row["train"], "train_no": row.get("train_no", ""),
+        "from_st": from_st, "to_st": row["to_station"],
+        "from_code": row.get("from_code"), "to_code": row.get("to_code"),
+        "from_no": from_no or row.get("from_no"), "to_no": to_no or row.get("to_no"),
+        "seat_types": row.get("seat_types", ""),
+        "dep": fmt_min(dep_abs), "arr": fmt_min(arr_abs),
+        "dep_abs": dep_abs, "arr_abs": arr_abs,
+        "seats": row.get("seats", {}), "day": dep_abs // 1440, "src": src,
+    }
+
+
+def add_days(date: str, days: int) -> str:
+    import datetime
+    d = datetime.date.fromisoformat(date) + datetime.timedelta(days=days)
+    return d.isoformat()
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -418,19 +594,39 @@ def main() -> None:
     p5.add_argument("--refresh", action="store_true")
     p5.add_argument("--no-cache", dest="no_cache", action="store_true")
 
-    p6 = sub.add_parser("gateway", help="收口站倒推（综合方案，默认）：直达兜底→收口站表G→收口站查→stops展开上客站→前段可达")
+    p6 = sub.add_parser("gateway", help="收口站倒推（综合方案，默认）：直达兜底→收口站表G→收口站查→stops展开上客站→前段可达→到达端最后一公里→多跳链路")
     p6.add_argument("--date", required=True)
     p6.add_argument("--from", dest="frm", required=True, help="出发城市，如 南昌")
-    p6.add_argument("--to", required=True, help="到达站，如 上海南（12306 会按同城展开）")
-    p6.add_argument("--accept", help="可接受的到达站，逗号分隔；默认=同城全部站（读站表知识库）")
+    p6.add_argument("--to", required=True, help="终到站，如 上海南（只认这个站；同城其他站走“最后一公里”接驳）")
+    p6.add_argument("--accept", help="可接受的终到站，逗号分隔；默认=--to 本身。同城其他站自动作为接驳门户")
     p6.add_argument("--arrive-before", dest="arrive_before", required=True, help="到达上限，如 12:00（跨日到达也算）")
     p6.add_argument("--after", help="前段发车下限，如 18:00")
     p6.add_argument("--province", required=True, help="出发省，如 江西：G 与上客站按 该省+邻省 过滤")
-    p6.add_argument("--margin", type=int, default=30, help="前段到达与后段发车的最小余量（分钟），默认 30")
-    p6.add_argument("--skip-front", dest="skip_front", action="store_true", help="跳过第 5 步前段可达查询（调试用）")
+    p6.add_argument("--margin", type=int, default=30, help="换乘最小余量（分钟），默认 30")
+    p6.add_argument("--max-transfers", dest="max_transfers", type=int, default=3,
+                    help="最多换乘次数 N（含到达端同城接驳），默认 3 → 最多 4 段车")
+    p6.add_argument("--cap", type=int, default=20000, help="链路上限（防止组合爆炸），默认 20000")
+    p6.add_argument("--skip-front", dest="skip_front", action="store_true", help="跳过前段可达查询（调试用）")
     p6.add_argument("--json", action="store_true")
     p6.add_argument("--refresh", action="store_true")
     p6.add_argument("--no-cache", dest="no_cache", action="store_true")
+
+    p7 = sub.add_parser("plan", help="读 gateway 结果 → 算价格/席别 → 绕路判定 → 分组+★优选（全量不删）")
+    p7.add_argument("--gateway", help="gateway 结果 JSON 路径；缺省按 --date/--to 自动找缓存")
+    p7.add_argument("--date", help="出发日（缺省取 gateway 文件里的）")
+    p7.add_argument("--to", help="终到站（用于自动找 gateway 缓存）")
+    p7.add_argument("--budget", type=float, help="总价上限（元）；超预算不删，只标超")
+    p7.add_argument("--berth", default="any", choices=["any", "sleeper", "seat"], help="夜车席别偏好：sleeper=要卧铺")
+    p7.add_argument("--max-transfers", dest="max_transfers", type=int, help="只保留 ≤N 次换乘（缺省取 gateway 的）")
+    p7.add_argument("--detour-tol", dest="detour_tol", type=float, default=-0.05,
+                    help="走廊投影容差：换乘站 t<容差 判绕路，默认 -0.05")
+    p7.add_argument("--show-detour", dest="show_detour", action="store_true", help="把 D 组（绕路/不推荐）也打印出来")
+    p7.add_argument("--top", type=int, default=5, help="每组 ★ 优选条数，默认 5")
+    p7.add_argument("--no-price", dest="no_price", action="store_true", help="不查票价（只看时刻，秒出）")
+    p7.add_argument("--out", help="另存 Markdown 结果文件路径")
+    p7.add_argument("--json", action="store_true")
+    p7.add_argument("--refresh", action="store_true")
+    p7.add_argument("--no-cache", dest="no_cache", action="store_true")
 
     args = ap.parse_args()
 
@@ -550,38 +746,42 @@ def main() -> None:
         if _to_prov:  # 到达省及其邻省也要纳入（如 南昌→上海：江苏是上海邻省，南京/苏州方向的车不能漏）
             scope.add(_to_prov)
             scope |= set((kb.get("adjacency") or {}).get(_to_prov) or [])
-        accept = ({x.strip() for x in args.accept.split(",") if x.strip()}
-                  if args.accept else set(kb_city_stations(kb, to["name"])))
+        accept = ({x.strip() for x in args.accept.split(",") if x.strip()} if args.accept else {to["name"]})
         accept.add(to["name"])
+        city_st = kb_city_stations(kb, to["name"])            # 终到城市全部站（含终到站自身）
+        portal_all = [s for s in city_st if s not in accept]   # 同城门户：走“最后一公里”接驳
+        frm_city = kb_city_stations(kb, frm["name"])           # 出发城市全部站（起点集合）
         code2name = {s["code"]: s["name"] for s in stations}
         name2code = {s["name"]: s["code"] for s in stations}
+        after_min = hm(args.after) if args.after else 0
+        ab_min = hm(args.arrive_before)
+        deadline = 1440 + ab_min
+        margin = args.margin
+        max_tr = args.max_transfers
 
-        def arriving(rows: list[dict]) -> list[dict]:
-            out = []
-            for r in rows:
-                if r["to_station"] not in accept:
-                    continue
-                if r["arrive"] == "24:00" or r["duration"] == "99:59":
-                    continue
-                if not (r["arrive_next_day"] or r["arrive"] <= args.arrive_before):
-                    continue
-                out.append(r)
-            return out
+        def valid_row(r: dict) -> bool:
+            return r["arrive"] != "24:00" and r["duration"] != "99:59" and bool(r["arrive"]) and bool(r["depart"])
 
-        # 1) 直达兜底
+        def qual(r: dict) -> bool:
+            return r["arrive_next_day"] or r["arrive"] <= args.arrive_before
+
+        # 1) 直达兜底：出发城市 → 终到城市（12306 城市对查询会返回同城全部站）
         raw, _ = get_trains(client, args.date, frm["code"], to["code"],
                             refresh=args.refresh, no_cache=args.no_cache)
-        direct = arriving([parse_row(x, code2name) for x in raw])
+        direct_all = [parse_row(x, code2name) for x in raw]
+        direct_all = [r for r in direct_all if valid_row(r)]
+        direct = [r for r in direct_all if r["to_station"] in accept and qual(r)]
+        direct_portal = [r for r in direct_all if r["to_station"] in portal_all and qual(r)]
 
-        # 2) G = 直达车 stops 并集（按 出发省+邻省 过滤，排除到达站本身）
+        # 2) G = 直达车（终到 + 同城门户）stops 并集，按 出发省+邻省 过滤，排除终到城市各站
         g_names: list[str] = []
         seen_g: set[str] = set()
-        for r in direct:
+        for r in direct + direct_portal:
             st, _ = get_stops(client, args.date, r["train_no"], r["from_code"], r["to_code"],
                               refresh=args.refresh, no_cache=args.no_cache)
             for s in st:
                 nm = s.get("station_name")
-                if not nm or nm in accept or nm in seen_g:
+                if not nm or nm in city_st or nm in seen_g:
                     continue
                 if name2prov.get(nm) not in scope:
                     continue
@@ -589,8 +789,9 @@ def main() -> None:
                 g_names.append(nm)
         g_size = len(g_names)
 
-        # 3) 收口站逐个查 → 到达车次；4) stops 展开上客站 + 自愈（上一站不在 G 的补进来，同轮再查一轮）
-        hits: dict[str, dict] = {}
+        # 3) 收口站逐个查 → 到达车次（终到 + 同城门户）；4) stops 展开上客站 + 自愈
+        hit_rows: dict[str, dict] = {}
+        hit_stops: dict[str, list] = {}
         fail_g: list[str] = []
         ups: dict[str, set] = {}
         healed: list[str] = []
@@ -610,29 +811,76 @@ def main() -> None:
                     if nm in g_names:
                         fail_g.append(nm)
                     continue
-                for x in arriving([parse_row(r, code2name) for r in raw2]):
-                    if x["train"] not in hits:
-                        new_hits.setdefault(x["train"], x)
+                for x in (parse_row(r, code2name) for r in raw2):
+                    if not valid_row(x) or not qual(x):
+                        continue
+                    if x["to_station"] not in accept and x["to_station"] not in portal_all:
+                        continue
+                    if x["train"] not in hit_rows and x["train"] not in new_hits:
+                        new_hits[x["train"]] = x
             if not new_hits:
                 break
-            hits.update(new_hits)
+            hit_rows.update(new_hits)
             next_q: list[str] = []
             for t, x in new_hits.items():
                 st, _ = get_stops(client, args.date, x["train_no"], x["from_code"], x["to_code"],
                                   refresh=args.refresh, no_cache=args.no_cache)
+                hit_stops[t] = st
                 names = [s.get("station_name") for s in st]
+                for nm in names[:-1]:
+                    if nm and nm not in city_st and name2prov.get(nm) in scope:
+                        ups.setdefault(nm, set()).add(t)
                 if len(names) >= 2:
                     prev = names[-2]
-                    if prev and prev not in seen_g and prev not in accept and name2prov.get(prev) in scope:
+                    if prev and prev not in seen_g and prev not in city_st and name2prov.get(prev) in scope:
                         seen_g.add(prev)
                         healed.append(prev)
                         next_q.append(prev)
-                for nm in names[:-1]:
-                    if nm and nm not in accept and name2prov.get(nm) in scope:
-                        ups.setdefault(nm, set()).add(t)
             if not next_q:
                 break
             queue = next_q
+
+        # 4b) 到达端最后一公里：夜车落在同城门户（如 上海松江）→ 查 门户→终到城市 的早班接驳
+        portals_hit = []
+        for x in hit_rows.values():
+            if x["to_station"] in portal_all and x["to_station"] not in portals_hit:
+                portals_hit.append(x["to_station"])
+        conn_rows: list[dict] = []
+        conn_proxy = False
+        done_src: set[str] = set()
+        srcs = list(portals_hit)
+        for _hop in range(2):  # 最多两跳接驳（门户→门户→终到站）
+            new_src: list[str] = []
+            for p in srcs:
+                if p in done_src:
+                    continue
+                done_src.add(p)
+                code = name2code.get(p)
+                if not code:
+                    continue
+                raw_c = []
+                try:  # 接驳发生在次日早上，按 date+1 查；超过预售期则以当日时刻表替代（proxy）
+                    raw_c, _ = get_trains(client, add_days(args.date, 1), code, to["code"],
+                                          refresh=args.refresh, no_cache=args.no_cache)
+                except SystemExit:
+                    conn_proxy = True
+                    try:
+                        raw_c, _ = get_trains(client, args.date, code, to["code"],
+                                              refresh=args.refresh, no_cache=args.no_cache)
+                    except SystemExit:
+                        raw_c = []
+                for x in (parse_row(r, code2name) for r in raw_c):
+                    if not valid_row(x):
+                        continue
+                    if x["to_station"] not in accept and x["to_station"] not in portal_all:
+                        continue
+                    conn_rows.append(x)
+                    if (x["to_station"] in portal_all and x["to_station"] not in done_src
+                            and x["to_station"] not in new_src):
+                        new_src.append(x["to_station"])
+            srcs = new_src
+            if not srcs:
+                break
 
         # 5) 前段可达：出发城市 → 上客站
         front: dict[str, list] = {}
@@ -646,50 +894,425 @@ def main() -> None:
             except SystemExit:
                 continue
             rs = [parse_row(r, code2name) for r in raw3]
-            rs = [r for r in rs if r["arrive"] != "24:00" and r["duration"] != "99:59"]
+            rs = [r for r in rs if valid_row(r)]
             if args.after:
                 rs = [r for r in rs if r["depart"] >= args.after]
             front[nm] = rs
 
-        coverage = (f"到达车次清单：直达兜底 {len(direct)} 趟 → G {g_size} 站（{args.province}+邻省过滤，"
-                    f"{args.date} 图）→ 命中到{to['name']}车 {len(hits)} 趟 → 上客站 {len(ups)} 个 → "
-                    f"前段查 {len(front)} 站 → 自愈新增 {len(healed)} 站" + (f"（{','.join(healed)}）" if healed else ""))
+        # 6) 建边：所有候选乘车段（统一用 day0 00:00 起的绝对分钟数）
+        edges: list[dict] = []
+        seen_e: set = set()
+
+        def push(e: dict) -> None:
+            k = (e["train"], e["from_st"], e["to_st"], e["dep_abs"], e["arr_abs"])
+            if k in seen_e:
+                return
+            seen_e.add(k)
+            edges.append(e)
+
+        for r in direct_all:
+            dep = hm(r["depart"])
+            arr = hm(r["arrive"])
+            if dep is None or arr is None:
+                continue
+            arr_abs = arr + (1440 if (r["arrive_next_day"] or arr < dep) else 0)
+            push(make_edge(r, r["from_station"], dep, arr_abs, "direct"))
+        for nm, rs in front.items():
+            for r in rs:
+                # 「起点同城 → 起点同城」的市内摆渡（如 南昌站→南昌西站）不算一段前段，直接丢掉
+                if r["to_station"] in frm_city and r["from_station"] in frm_city:
+                    continue
+                dep = hm(r["depart"])
+                arr = hm(r["arrive"])
+                if dep is None or arr is None:
+                    continue
+                arr_abs = arr + (1440 if (r["arrive_next_day"] or arr < dep) else 0)
+                push(make_edge(r, r["from_station"], dep, arr_abs, "front"))
+        for t, x in hit_rows.items():
+            st = hit_stops.get(t) or []
+            seq = _seq_minutes(st)
+            names = [s.get("station_name") for s in st]
+            arr_h = hm(x["arrive"])
+            if not names or names[-1] != x["to_station"] or arr_h is None:
+                continue
+            arr_abs = 1440 + arr_h  # 夜车到达按次日清晨计
+            dest_seq = seq[-1][0] if seq and seq[-1] else None
+            if dest_seq is None:
+                continue
+            for i, s in enumerate(st[:-1]):
+                nm = names[i]
+                sm = seq[i] if i < len(seq) else None
+                if not nm or not sm or sm[1] is None:
+                    continue
+                if nm in city_st or name2prov.get(nm) not in scope:
+                    continue
+                travel = dest_seq - sm[1]
+                if travel <= 0:
+                    continue
+                dep_abs = arr_abs - travel
+                if dep_abs < 0:
+                    continue
+                e = make_edge(x, nm, dep_abs, arr_abs, "hit",
+                              from_no=str(s.get("station_no") or ""), to_no=str(x.get("to_no") or ""))
+                e["from_code"] = name2code.get(nm)
+                push(e)
+        for x in conn_rows:
+            dep = hm(x["depart"])
+            arr = hm(x["arrive"])
+            if dep is None or arr is None:
+                continue
+            dep_abs = 1440 + dep
+            arr_abs = 1440 + arr + (1440 if arr < dep else 0)
+            push(make_edge(x, x["from_station"], dep_abs, arr_abs, "conn"))
+
+        # 7) 枚举 起点→accept 的全部时间可行链（≤ max_transfers 次换乘）
+        raw_chains, truncated = enumerate_chains(
+            edges, set(frm_city), accept, after_min, deadline, margin, max_tr, cap=args.cap,
+            same_day_max=ab_min)
+        chains: list[list[dict]] = []
+        seen_c: set = set()
+        for c in raw_chains:
+            k = tuple((e["train"], e["from_st"], e["to_st"]) for e in c)
+            if k in seen_c:
+                continue
+            seen_c.add(k)
+            chains.append(c)
+        by_tr: dict[int, int] = {}
+        for c in chains:
+            by_tr[len(c) - 1] = by_tr.get(len(c) - 1, 0) + 1
+        hit_accept_n = sum(1 for x in hit_rows.values() if x["to_station"] in accept)
+        hit_portal_n = sum(1 for x in hit_rows.values() if x["to_station"] in portal_all)
+        coverage = (f"到达车次：直达兜底 {len(direct)} 趟（终到{','.join(sorted(accept))}）＋同城门户直达 {len(direct_portal)} 趟"
+                    f" → G {g_size} 站（{args.province}+邻省过滤，{args.date} 图）→ 收口站命中 {len(hit_rows)} 趟"
+                    f"（到终到站 {hit_accept_n} / 到同城门户 {hit_portal_n}）→ 上客站 {len(ups)} 个 → 前段查 {len(front)} 站"
+                    f" → 自愈新增 {len(healed)} 站" + (f"（{','.join(healed)}）" if healed else "")
+                    + f" → 同城接驳 {len(conn_rows)} 段（门户 {'、'.join(portals_hit) or '无'}）"
+                    + ("〔接驳为邻日时刻表替代〕" if conn_proxy else "")
+                    + f" → 建边 {len(edges)} 条 → 链路 {len(chains)} 条（换乘次数分布 {dict(sorted(by_tr.items()))}）"
+                    + ("〔已达 cap，结果被截断〕" if truncated else ""))
         out = {
             "meta": {
-                "built_at": time.strftime("%Y-%m-%d %H:%M"),
+                "built_at": time.strftime("%Y-%m-%d %H:%M"), "version": "v2.3",
                 "date": args.date, "from": frm["name"], "to": to["name"], "accept": sorted(accept),
+                "city_stations": city_st, "portals": portal_all, "frm_city": frm_city,
                 "arrive_before": args.arrive_before, "after": args.after,
+                "margin": margin, "max_transfers": max_tr,
                 "province": args.province, "scope": sorted(scope),
+                "conn_proxy": conn_proxy,
             },
-            "stats": {"direct": len(direct), "G": g_size, "hits": len(hits), "ups": len(ups),
-                      "front": len(front), "healed": healed, "fail_g": fail_g},
+            "stats": {"direct": len(direct), "direct_portal": len(direct_portal), "G": g_size,
+                      "hits": len(hit_rows), "hits_accept": hit_accept_n, "hits_portal": hit_portal_n,
+                      "conn_rows": len(conn_rows), "ups": len(ups), "front": len(front),
+                      "edges": len(edges), "chains": len(chains), "chains_by_transfers": by_tr,
+                      "by_transfers": {str(k): v for k, v in by_tr.items()},
+                      "truncated": truncated, "healed": healed, "fail_g": fail_g},
             "coverage": coverage,
             "G": g_names + healed,
             "direct": direct,
-            "hits": list(hits.values()),
+            "hits": list(hit_rows.values()),
             "ups": {k: sorted(v) for k, v in ups.items()},
-            "front": front,
+            "front": {k: [{"train": r["train"], "from": r["from_station"], "depart": r["depart"],
+                           "to": r["to_station"], "arrive": r["arrive"]} for r in v] for k, v in front.items()},
+            "edges": edges,
         }
         gd = CACHE / "gateway"
         gd.mkdir(parents=True, exist_ok=True)
         fp = gd / f"gateway_{to['code']}_{args.date}.json"
         fp.write_text(json.dumps(out, ensure_ascii=False), "utf-8")
         if args.json:
-            print(json.dumps({k: out[k] for k in ("meta", "stats", "coverage", "G")} |
-                             {"hits": [{"train": x["train"], "from": x["from_station"], "depart": x["depart"],
-                                        "to": x["to_station"], "arrive": x["arrive"],
-                                        "next_day": x["arrive_next_day"]} for x in out["hits"]],
-                              "ups": out["ups"]}, ensure_ascii=False, indent=2))
+            print(json.dumps({"meta": out["meta"], "stats": out["stats"], "coverage": coverage,
+                              "chains": [[{"train": e["train"], "from": e["from_st"], "dep": e["dep"],
+                                           "to": e["to_st"], "arr": e["arr"], "day": e["day"]} for e in c]
+                                         for c in chains]}, ensure_ascii=False, indent=2))
         else:
             print(coverage)
-            print(f"G({g_size}): " + _join_short(g_names))
-            for t, x in sorted(hits.items(), key=lambda kv: kv[1]["arrive"]):
-                up_list = sorted(k for k, v in ups.items() if t in v)
-                print(f"  {t:7}{x['from_station']} {x['depart']} → {x['to_station']} {x['arrive']}"
-                      f"{'+1' if x['arrive_next_day'] else ''}   上客站: {_join_short(up_list, 12)}")
-            if fail_g:
-                print("未解析/查询失败的收口站：" + _join_short(fail_g))
-            print(f"（结果已落盘：{fp}）")
+            print(f"G({g_size}): " + _join_short(g_names + healed))
+            print(f"（结果已落盘：{fp}；下一步：rail.py plan --gateway {fp} --budget N --berth sleeper）")
+        return
+
+    if args.cmd == "plan":
+        gd = CACHE / "gateway"
+        gpath = Path(args.gateway) if args.gateway else None
+        if gpath is None:
+            if not (args.date and args.to):
+                raise SystemExit("plan 需要 --gateway 文件，或同时给 --date 与 --to 自动找缓存")
+            to_r = resolve_station(stations, args.to)
+            gpath = gd / f"gateway_{to_r['code']}_{args.date}.json"
+        if not gpath.exists():
+            raise SystemExit(f"找不到 gateway 结果：{gpath}（先跑 gateway）")
+        gw = json.loads(gpath.read_text("utf-8"))
+        meta = gw["meta"]
+        if not gw.get("edges"):
+            raise SystemExit("这份 gateway 结果里没有 edges —— 请用 v2.3 的 gateway 重新跑一遍")
+        date = args.date or meta["date"]
+        edges = gw["edges"]
+        max_tr = args.max_transfers if args.max_transfers is not None else meta.get("max_transfers", 3)
+        after_min = hm(meta.get("after")) if meta.get("after") else 0
+        ab_min = hm(meta["arrive_before"])
+        deadline = 1440 + ab_min
+        margin = int(meta.get("margin", 30))
+        accept = set(meta["accept"])
+        frm_city = set(meta["frm_city"])
+        raw_chains, truncated = enumerate_chains(edges, frm_city, accept, after_min, deadline, margin, max_tr,
+                                                 same_day_max=ab_min)
+        chains: list[list[dict]] = []
+        seen_c: set = set()
+        for c in raw_chains:
+            k = tuple((e["train"], e["from_st"], e["to_st"]) for e in c)
+            if k in seen_c:
+                continue
+            seen_c.add(k)
+            chains.append(c)
+
+        # 绕路判定：换乘站相对 起点城市→终点城市 走廊的投影 t < tol → 绕路
+        kb = load_kb()
+        st_idx = kb_station_index(kb)
+        coords = load_coords().get("coords", {})
+        to_prov = st_idx.get(meta["to"], {}).get("prov", "")
+        frm_prov = st_idx.get(meta["from"], {}).get("prov", "")
+        O = coords.get(frm_prov, {}).get(st_idx.get(meta["from"], {}).get("city", ""))
+        D = coords.get(to_prov, {}).get(st_idx.get(meta["to"], {}).get("city", ""))
+        tol = args.detour_tol
+
+        def via_info(chain: list[dict]) -> tuple[bool, float | None, list]:
+            if not O or not D:
+                return False, None, []
+            ts = []
+            for e in chain[:-1]:
+                si = st_idx.get(e["to_st"])
+                xy = coords.get(si["prov"], {}).get(si["city"]) if si else None
+                if not xy:
+                    continue
+                t = corridor_t(O, D, xy)
+                if t is not None:
+                    ts.append((round(t, 3), e["to_st"]))
+            if not ts:
+                return False, None, []
+            mn = min(ts, key=lambda x: x[0])
+            return (mn[0] < tol), mn[0], ts
+
+        # 票价
+        def _money(v) -> float | None:
+            try:
+                return float(str(v).replace("¥", "").replace("元", "").replace(",", "").strip())
+            except Exception:
+                return None
+
+        price_cache: dict = {}
+
+        def leg_price(e: dict) -> dict:
+            key = (e["train_no"], e.get("from_no"), e.get("to_no"), e.get("seat_types"))
+            if key in price_cache:
+                return price_cache[key]
+            if args.no_price or not e.get("train_no") or not e.get("from_no") or not e.get("to_no"):
+                price_cache[key] = {}
+                return {}
+            try:
+                data, _ = get_price(client, date, e["train_no"], e["from_no"], e["to_no"],
+                                    e.get("seat_types", ""), refresh=args.refresh, no_cache=args.no_cache)
+            except (SystemExit, Exception):
+                data = {}
+            row = {}
+            for k, label in SEAT_LABELS.items():
+                m = _money(data.get(k)) if isinstance(data, dict) else None
+                if m is not None:
+                    row[label] = m
+            if isinstance(data, dict):
+                for item in (data.get("OT") or []):
+                    if isinstance(item, dict):
+                        lab = SEAT_LABELS.get(item.get("type"), item.get("type"))
+                        m = _money(item.get("price"))
+                    else:
+                        parts = str(item).replace(":", " ").replace("：", " ").split()
+                        lab = SEAT_LABELS.get(parts[0], parts[0]) if parts else None
+                        m = _money(parts[-1]) if len(parts) >= 2 else None
+                    if lab and m is not None and lab not in row:
+                        row[lab] = m
+            price_cache[key] = row
+            return row
+
+        plans = []
+        for chain in chains:
+            transfers = len(chain) - 1
+            is_detour, min_t, ts = via_info(chain)
+            legs_out = []
+            total = 0.0
+            missing_price = False
+            sleep_note = ""
+            overnight_idx = None
+            for i, e in enumerate(chain):
+                cross = e["dep_abs"] < 1440 <= e["arr_abs"]
+                if cross:
+                    overnight_idx = i
+            if overnight_idx is None:
+                # 没有跨零点段：把跨日（day>=1 发车）的最长一段当夜车
+                cands = [i for i, e in enumerate(chain) if e["arr_abs"] - e["dep_abs"] >= 180]
+                overnight_idx = cands[-1] if cands else None
+            for i, e in enumerate(chain):
+                pr = leg_price(e)
+                is_night = (i == overnight_idx)
+                chosen = None
+                if is_night and args.berth == "sleeper":
+                    cand = {k: v for k, v in pr.items() if k in SLEEPER_LABELS}
+                elif is_night and args.berth == "seat":
+                    cand = {k: v for k, v in pr.items() if k not in SLEEPER_LABELS}
+                else:
+                    cand = dict(pr)
+                if cand:
+                    chosen = min(cand.items(), key=lambda kv: kv[1])
+                    total += chosen[1]
+                elif pr:
+                    chosen = min(pr.items(), key=lambda kv: kv[1])
+                    total += chosen[1]
+                else:
+                    if not args.no_price:
+                        missing_price = True
+                avail = None
+                if chosen:
+                    avail = seat_avail(e.get("seats") or {}, chosen[0])
+                legs_out.append({
+                    "train": e["train"], "from": e["from_st"], "dep": e["dep"],
+                    "to": e["to_st"], "arr": e["arr"], "day": e["day"],
+                    "seat": chosen[0] if chosen else None, "price": chosen[1] if chosen else None,
+                    "night": is_night, "src": e["src"], "avail": avail,
+                })
+            # 夜车卧铺是否有余票（取夜车段的 seats）
+            berth_ok = None
+            if overnight_idx is not None:
+                seats = chain[overnight_idx].get("seats") or {}
+                flags = [seat_avail(seats, k) for k in ("软卧", "硬卧", "动卧", "高级软卧")]
+                if any(f is True for f in flags):
+                    berth_ok = True
+                    sleep_note = "卧铺有余票"
+                elif any(f is False for f in flags):
+                    berth_ok = False
+                    sleep_note = "卧铺无余票/无卧铺席别"
+                else:
+                    sleep_note = "卧铺余票未知"
+            # 换乘等待
+            waits = [(chain[i + 1]["dep_abs"] - chain[i]["arr_abs"]) for i in range(len(chain) - 1)]
+            max_wait = max(waits) if waits else 0
+            over_budget = (args.budget is not None and not missing_price and total > args.budget)
+            no_berth = (args.berth == "sleeper" and overnight_idx is not None and berth_ok is False)
+            plans.append({
+                "group": None, "transfers": transfers, "legs": legs_out,
+                "arrive": chain[-1]["arr_abs"], "arrive_str": fmt_min(chain[-1]["arr_abs"]) + ("+1" if chain[-1]["arr_abs"] >= 1440 else ""),
+                "arrive_station": chain[-1]["to_st"], "total": None if (missing_price or args.no_price) else round(total, 1),
+                "min_t": min_t, "detour": is_detour, "via_t": ts,
+                "max_wait": max_wait, "berth_ok": berth_ok, "sleep_note": sleep_note,
+                "over_budget": over_budget, "no_berth": no_berth, "missing_price": missing_price,
+                "star": False,
+            })
+
+        # 分组：直达 / A=1换乘 / B=2换乘 / C=3换乘 / D=绕路（只按几何判，不删）
+        # 预算超、要卧铺却没卧铺：留在原组，只打标（筛选后移，不丢候选）
+        for p in plans:
+            p["notes"] = []
+            if p["over_budget"]:
+                p["notes"].append(f"超预算{args.budget:g}")
+            if p["no_berth"]:
+                p["notes"].append("夜车无卧铺余票")
+            if p["missing_price"]:
+                p["notes"].append("票价未取")
+            if p["detour"]:
+                p["group"] = "D"
+                p["reason"] = f"绕路（走廊投影 t={p['min_t']} < 容差 {tol}）"
+            else:
+                p["group"] = {0: "直达", 1: "A", 2: "B", 3: "C"}.get(p["transfers"], "C")
+                p["reason"] = ""
+        # ★ 优选：先保证满足预算+卧铺，再按 到达早 → 换乘少 → 最长等待≤2h → 总价低
+        for grp in ("直达", "A", "B", "C"):
+            pool = [p for p in plans if p["group"] == grp]
+            pool.sort(key=lambda p: (1 if (p["over_budget"] or p["no_berth"]) else 0,
+                                     1 if any(l.get("avail") is False for l in p["legs"]) else 0,
+                                     p["arrive"], p["transfers"], 1 if p["max_wait"] > 120 else 0,
+                                     p["total"] if p["total"] is not None else 9e9))
+            for p in pool[: max(0, args.top)]:
+                p["star"] = True
+
+        # 绝对时间挂到 legs 上（算等待时间 / 打印 +1）
+        for p, chain in zip(plans, chains):
+            for i, l in enumerate(p["legs"]):
+                l["dep_abs"] = chain[i]["dep_abs"]
+                l["arr_abs"] = chain[i]["arr_abs"]
+            for i in range(len(p["legs"]) - 1):
+                w = p["legs"][i + 1]["dep_abs"] - p["legs"][i]["arr_abs"]
+                p["legs"][i]["wait_min"] = w
+                p["legs"][i]["wait_str"] = f"{w // 60}h{w % 60:02d}" if w >= 60 else f"{w}分"
+
+        def chain_str(p: dict) -> str:
+            s = []
+            for i, l in enumerate(p["legs"]):
+                arr = l["arr"] + ("+1" if l["arr_abs"] >= 1440 and l["dep_abs"] < 1440 else "")
+                if l["arr_abs"] >= 1440 and l["dep_abs"] >= 1440:
+                    arr = l["arr"]  # 同一天（次日上午）
+                seat = f"〔{l['seat']} {l['price']:g}{'·无票' if l.get('avail') is False else ''}〕" if l["seat"] else ""
+                s.append(f"{l['train']} {l['from']} {l['dep']}→{l['to']} {arr}{seat}")
+                if i < len(p["legs"]) - 1:
+                    s.append(f" 换{p['legs'][i]['wait_str']} ")
+            return "".join(s)
+
+        def money_str(p: dict) -> str:
+            if p["total"] is None:
+                return "未取价" if args.no_price else "票价未取"
+            bits = [f"{l['seat']}{l['price']:g}" if l["seat"] else "?" for l in p["legs"]]
+            return f"{p['total']:g}（" + "+".join(bits) + "）"
+
+        labels = {"直达": "直达（0 换乘）", "A": "A 组（1 换乘）", "B": "B 组（2 换乘，含到达端同城接驳）",
+                  "C": "C 组（3 换乘）", "D": "D 组（绕路 / 不推荐，默认折叠）"}
+        counts = {g: sum(1 for p in plans if p["group"] == g) for g in ("直达", "A", "B", "C", "D")}
+        list_detour = args.show_detour or args.json
+        lines: list[str] = []
+        lines.append(f"# 方案清单  {meta['from']} → {meta['to']}  出发日 {date}（{meta.get('after') or '00:00'} 后发车，次日 {meta['arrive_before']} 前到）")
+        lines.append(f"约束：最多 {max_tr} 次换乘 ｜ 终到只认 {','.join(sorted(accept))}（同城站走最后一公里接驳） ｜ 走廊容差 t≥{tol} ｜ "
+                     f"预算 {args.budget if args.budget is not None else '不限'} ｜ 席别偏好 {args.berth}")
+        if truncated:
+            lines.append("⚠️ 链路命中 cap 被截断，结果可能不全")
+        bad = [p for p in plans if p["missing_price"]]
+        if bad:
+            lines.append(f"⚠️ {len(bad)} 条链路有路段票价没取到（标“票价未取”，时刻仍有效）")
+        for g in ("直达", "A", "B", "C", "D"):
+            pool = [p for p in plans if p["group"] == g]
+            if not pool:
+                continue
+            if g == "D" and not list_detour:
+                lines.append("")
+                lines.append(f"## {labels[g]}：{len(pool)} 条（默认不列）。想看：加 --show-detour 或说“看绕路/看 D 组”")
+                continue
+            pool.sort(key=lambda p: (0 if p["star"] else 1, p["arrive"], p["transfers"], p["max_wait"],
+                                     p["total"] if p["total"] is not None else 9e9))
+            lines.append("")
+            if g == "D":
+                lines.append(f"## {labels[g]}：{len(pool)} 条（仅列出，不参与★优选）")
+            else:
+                lines.append(f"## {labels[g]}：{len(pool)} 条（★=优选 {min(args.top, len(pool))} 条）")
+            for i, p in enumerate(pool, 1):
+                mark = "★" if p["star"] else " "
+                extra = list(p.get("notes") or [])
+                if p.get("reason"):
+                    extra.insert(0, p["reason"])
+                tag = ("｜" + "，".join(extra)) if extra else ""
+                lines.append(f"{mark}{i:>3}. {chain_str(p)}｜{p['transfers']}换｜到 {p['arrive_str']}｜{money_str(p)}｜{p['sleep_note'] or '—'}{tag}")
+        if counts.get("D", 0) and list_detour:
+            lines.append("")
+            lines.append("（D 组理由：绕路 = 某个换乘站落在 起点→终点 走廊后方（投影 t<容差）；或要卧铺但夜车无卧铺/无余票；或超预算）")
+        if not list_detour and counts.get("D", 0):
+            lines.append("")
+            lines.append(f"提示：另有 D 组（绕路/不推荐）{counts['D']} 条没有列出（比如先往反方向折返再去终点的路线）。想看可以说“看绕路”，或重跑加 --show-detour。")
+        summary = {"file": str(gpath), "date": date, "from": meta["from"], "to": meta["to"],
+                   "counts": counts, "total": len(plans), "budget": args.budget, "berth": args.berth,
+                   "detour_tol": tol, "show_detour": bool(args.show_detour)}
+        pd = CACHE / "plans"
+        pd.mkdir(parents=True, exist_ok=True)
+        plan_json = pd / (f"plan_{meta['to']}_{date}{'_no-price' if args.no_price else ''}.json")
+        plan_json.write_text(json.dumps({"summary": summary, "plans": plans}, ensure_ascii=False), "utf-8")
+        if args.out:
+            Path(args.out).write_text("\n".join(lines) + "\n", "utf-8")
+        if args.json:
+            print(json.dumps({"summary": summary, "plans": plans}, ensure_ascii=False, indent=2))
+        else:
+            print("\n".join(lines))
+            print(f"\n（全量 JSON（含未列出的 D 组）：{plan_json}；另存 Markdown 可加 --out 路径）")
         return
 
     frm = resolve_station(stations, args.frm)
@@ -736,6 +1359,8 @@ def main() -> None:
                 "O": "二等座",
                 "A4": "软卧",
                 "A3": "硬卧",
+                "AI": "一等卧",
+                "AJ": "二等卧",
                 "A1": "硬座",
                 "WZ": "无座",
                 "A6": "高级软卧",
@@ -746,7 +1371,10 @@ def main() -> None:
                     print(f"  {label}\t{data[k]}")
             if data.get("OT"):
                 for item in data["OT"]:
-                    print(f"  {item.get('type')}\t{item.get('price')}")
+                    if isinstance(item, dict):
+                        print(f"  {item.get('type')}\t{item.get('price')}")
+                    else:
+                        print(f"  {item}")
     else:
         if rows:
             stops, stop_cached = get_stops(client, args.date, rows[0]["train_no"], frm["code"], to["code"],
