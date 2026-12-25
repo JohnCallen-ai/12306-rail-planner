@@ -8,7 +8,7 @@
    必须被搜出来，且接驳占一次换乘额度（max_transfers=2 能出，=1 出不来）。
 2. 单调性：换乘上限 1 ≤ 2 ≤ 3 的可行链集合必须逐级包含（放宽约束不能反而少方案）。
 3. 完备性：和一份独立写的暴力枚举逐条比对，不许悄悄漏链。
-4. 到达规则：当日到达必须 ≤ arrive-before；跨日到达按次日 arrive-before 算。
+4. 到达规则：按绝对分钟判断 <= 次日 arrive-before（当日 22:28 也算）；只有 overnight=True 才强制跨日。
 5. 绕路几何：走廊投影 t 在起点身后判绕路、前方不判；容差生效。
 6. 席别余票别名：动卧的 一等卧↔软卧、二等卧↔硬卧 对应正确。
 
@@ -45,16 +45,16 @@ def test_last_mile():
         # 只有把门户接驳算进链路，才能到“丁”；且它是 2 次换乘
     ]
     got2, _ = rail.enumerate_chains(edges, {"甲"}, {"丁"}, 18 * 60, 24 * 60 + 12 * 60, 30,
-                                     max_transfers=2, same_day_max=12 * 60)
+                                     max_transfers=2)
     assert len(got2) == 1, f"最后一公里链路应恰好 1 条，实际 {len(got2)}"
     assert [e["train"] for e in got2[0]] == ["F1", "N1", "C1"]
     got1, _ = rail.enumerate_chains(edges, {"甲"}, {"丁"}, 18 * 60, 24 * 60 + 12 * 60, 30,
-                                     max_transfers=1, same_day_max=12 * 60)
+                                     max_transfers=1)
     assert not got1, "接驳要占一次换乘：上限 1 时不应凑出 3 段链"
     # 换乘余量不够（衔接只留 10 分钟）也判不可行
     edges[2]["dep_abs"] = 24 * 60 + 6 * 60 + 10
     got_tight, _ = rail.enumerate_chains(edges, {"甲"}, {"丁"}, 18 * 60, 24 * 60 + 12 * 60, 30,
-                                         max_transfers=2, same_day_max=12 * 60)
+                                         max_transfers=2)
     assert not got_tight, "换乘余量 30 分钟没满足，不应出链"
     print("PASS 1 到达端最后一公里（含换乘额度、换乘余量）")
 
@@ -71,7 +71,7 @@ def test_monotonic():
     res = {}
     for n in (1, 2, 3):
         got, truncated = rail.enumerate_chains(edges, {"甲"}, {"丁"}, 18 * 60, 24 * 60 + 12 * 60, 30,
-                                                max_transfers=n, same_day_max=12 * 60)
+                                                max_transfers=n)
         assert not truncated
         res[n] = keys(got)
     assert res[1] <= res[2] <= res[3], f"换乘上限放宽后集合应只增不减：{[len(res[i]) for i in (1,2,3)]}"
@@ -79,7 +79,7 @@ def test_monotonic():
     print(f"PASS 2 单调性（1换 {len(res[1])} 条 ⊆ 2换 {len(res[2])} 条 ⊆ 3换 {len(res[3])} 条）")
 
 
-def _brute(edges, start, accept, after, deadline, margin, max_transfers, same_day_max):
+def _brute(edges, start, accept, after, deadline, margin, max_transfers, overnight=False):
     """独立暴力枚举：按边序列的笛卡尔积逐个验，不复用被测代码的 DFS 剪枝。"""
     out = set()
     n = max_transfers + 1
@@ -107,7 +107,7 @@ def _brute(edges, start, accept, after, deadline, margin, max_transfers, same_da
             if combo[-1]["to_st"] not in accept or combo[-1]["arr_abs"] > deadline:
                 continue
             a = combo[-1]["arr_abs"]
-            if not (a >= 1440 or a <= same_day_max):
+            if overnight and a < 1440:
                 continue
             out.add(tuple((e["train"], e["from_st"], e["to_st"]) for e in combo))
     return out
@@ -117,7 +117,7 @@ def test_completeness():
     edges = [
         edge("F1", "甲", "乙", 18 * 60 + 30, 19 * 60 + 30),
         edge("F2", "甲", "丙", 19 * 60, 19 * 60 + 40),
-        edge("F3", "甲", "丁", 18 * 60 + 40, 22 * 60 + 28),          # 当日 22:28 到 → 应被到达规则拒
+        edge("F3", "甲", "丁", 18 * 60 + 40, 22 * 60 + 28),          # 当日 22:28 到 → 早于次日12:00，应保留
         edge("N1", "乙", "丙", 21 * 60, 24 * 60 + 6 * 60, "hit"),
         edge("N2", "丙", "戊", 20 * 60, 24 * 60 + 5 * 60 + 50, "hit"),
         edge("N3", "乙", "丁", 22 * 60, 24 * 60 + 7 * 60, "hit"),
@@ -126,13 +126,33 @@ def test_completeness():
         edge("X1", "乙", "乙", 20 * 60, 20 * 60 + 10),               # 自环，不许走
     ]
     got, _ = rail.enumerate_chains(edges, {"甲"}, {"丁"}, 18 * 60, 24 * 60 + 12 * 60, 30,
-                                   max_transfers=3, same_day_max=12 * 60)
+                                   max_transfers=3)
     mine = keys(got)
-    ref = _brute(edges, "甲", {"丁"}, 18 * 60, 24 * 60 + 12 * 60, 30, 3, 12 * 60)
+    ref = _brute(edges, "甲", {"丁"}, 18 * 60, 24 * 60 + 12 * 60, 30, 3)
     assert mine == ref, f"枚举结果和暴力枚举不一致：多 {mine - ref} / 少 {ref - mine}"
-    assert ("F3", "甲", "丁") not in {k[0] for k in mine}, "当日 22:28 到不应算‘次日 12:00 前到’"
+    assert ("F3", "甲", "丁") in {k[0] for k in mine}, "当日 22:28 到早于次日 12:00，不应被误杀"
     assert mine, "样例应有可行链"
-    print(f"PASS 3 完备性：与暴力枚举 {len(ref)} 条逐条一致（含自环拦截、当日到达拦截）")
+    print(f"PASS 3 完备性：与暴力枚举 {len(ref)} 条逐条一致（含自环拦截、当日 22:28 保留）")
+
+
+def test_arrival_semantics():
+    """到达口径：默认‘不晚于次日 12:00’包含当日 22:28；overnight=True 才强制跨日。"""
+    edges = [
+        edge("D1", "甲", "丁", 18 * 60 + 40, 22 * 60 + 28, "direct"),  # 当日 22:28
+        edge("D2", "甲", "丁", 8 * 60 + 3, 12 * 60 + 10, "direct"),   # 当日 12:10
+        edge("N1", "甲", "丁", 21 * 60, 24 * 60 + 6 * 60, "direct"),  # 次日 06:00
+    ]
+    got, _ = rail.enumerate_chains(edges, {"甲"}, {"丁"}, 18 * 60, 24 * 60 + 12 * 60, 30, 2)
+    k = {x[0] for x in keys(got)}
+    assert ("D1", "甲", "丁") in k, "当日 22:28 必须保留"
+    assert ("N1", "甲", "丁") in k, "次日 06:00 必须保留"
+    assert ("D2", "甲", "丁") not in k, "08:03 出发不满足 18:00 后"
+    got_day, _ = rail.enumerate_chains(edges, {"甲"}, {"丁"}, 8 * 60, 24 * 60 + 12 * 60, 30, 2)
+    assert ("D2", "甲", "丁") in {x[0] for x in keys(got_day)}, "当日 12:10 也早于次日 12:00，应保留"
+    got_ov, _ = rail.enumerate_chains(edges, {"甲"}, {"丁"}, 18 * 60, 24 * 60 + 12 * 60, 30, 2,
+                                      overnight=True)
+    assert {x[0] for x in keys(got_ov)} == {("N1", "甲", "丁")}, "overnight=True 只留跨日到达"
+    print("PASS 3b 到达口径：默认含当日 22:28，overnight 才只留跨日")
 
 
 def test_detour():
@@ -178,12 +198,12 @@ def test_report_filter_rules():
     assert rep.dep_ok(24 * 60 + 30, "20:00", None) is True
     assert rep.dep_ok(24 * 60 + 30, None, "23:00") is False   # ≤23:00 只认当日 23:00 前发车
     assert rep.dep_ok(22 * 60, "20:00", "23:00") is True
-    # 到达不晚于 12:00：当日 11:00 可、当日 22:00 不可（不能把白天到的算成次日 12 点前到）、次日 10:00 可、次日 13:00 不可
+    # 到达不晚于次日 12:00：当日 11:00/22:00 都算（都早于次日 12:00），次日 10:00 可、次日 13:00 不可
     assert rep.arrive_ok(11 * 60, 12 * 60) is True
-    assert rep.arrive_ok(22 * 60, 12 * 60) is False
+    assert rep.arrive_ok(22 * 60, 12 * 60) is True
     assert rep.arrive_ok(24 * 60 + 10 * 60, 12 * 60) is True
     assert rep.arrive_ok(24 * 60 + 13 * 60, 12 * 60) is False
-    print("PASS 6 筛选器时间口径（首段/夜车出发窗口、到达按日判断）")
+    print("PASS 6 筛选器时间口径（首段/夜车出发窗口、到达不晚于次日）")
 
 
 def test_trip_merge_invariants():
@@ -312,6 +332,7 @@ if __name__ == "__main__":
     test_last_mile()
     test_monotonic()
     test_completeness()
+    test_arrival_semantics()
     test_detour()
     test_misc()
     test_report_filter_rules()

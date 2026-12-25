@@ -507,9 +507,11 @@ def _seq_minutes(stops: list[dict]) -> list:
 def enumerate_chains(edges: list[dict], start_stations: set[str], accept: set[str],
                      after_min: int, deadline: int, margin: int,
                      max_transfers: int, cap: int = 20000,
-                     same_day_max: int = 0) -> tuple[list[list[dict]], bool]:
+                     overnight: bool = False) -> tuple[list[list[dict]], bool]:
     """在带时间（分钟，day0 00:00 起算）的有向边集上枚举 起点→accept 的所有时间可行链。
 
+    deadline 是绝对分钟上限（次日 arrive-before）；默认允许当日到达（如 22:28 也早于次日 12:00）。
+    overnight=True 时才强制要求跨日到达（arr_abs >= 1440），用于“必须过夜/必须次日到”的场景。
     纯函数、不联网：可用合成小图做回归测试。
     返回 (chains, truncated)。每条链 = 边列表；换乘次数 = len(chain)-1。
     """
@@ -525,9 +527,12 @@ def enumerate_chains(edges: list[dict], start_stations: set[str], accept: set[st
     def dfs(node: str, ready: int, legs: list[dict], visited: set[str]) -> None:
         nonlocal truncated
         if len(legs) >= 1 and node in accept:
-            # 到达规则：跨日到达按 deadline（次日 arrive-before）；当日到达必须在 same_day_max 之前
+            # 到达规则：只按绝对分钟判断是否超过“次日 arrive-before”的最终时限；当日 22:28 也 <= 次日 12:00。
+            # 只有明确要求过夜（overnight=True）才强制跨日到达。
             a = legs[-1]["arr_abs"]
-            if not (a >= 1440 or a <= same_day_max):
+            if a > deadline:
+                return
+            if overnight and a < 1440:
                 return
             results.append(list(legs))
             if len(results) >= cap:
@@ -638,7 +643,10 @@ def main() -> None:
     p6.add_argument("--from", dest="frm", required=True, help="出发城市，如 南昌")
     p6.add_argument("--to", required=True, help="终到站，如 上海南（只认这个站；同城其他站走“最后一公里”接驳）")
     p6.add_argument("--accept", help="可接受的终到站，逗号分隔；默认=--to 本身。同城其他站自动作为接驳门户")
-    p6.add_argument("--arrive-before", dest="arrive_before", required=True, help="到达上限，如 12:00（跨日到达也算）")
+    p6.add_argument("--arrive-before", dest="arrive_before", required=True,
+                    help="最晚到达（按次日 HH:MM 计，如 12:00 即不晚于次日 12:00；当日 22:28 等更早到达也算）")
+    p6.add_argument("--overnight", action="store_true",
+                    help="必须过夜/跨日到达（arr_abs >= 次日 00:00）；默认不要求，当日到达若早于次日时限也算")
     p6.add_argument("--after", help="前段发车下限，如 18:00")
     p6.add_argument("--province", required=True, help="出发省，如 江西：G 与上客站按 该省+邻省 过滤")
     p6.add_argument("--margin", type=int, default=30, help="换乘最小余量（分钟），默认 30")
@@ -658,6 +666,8 @@ def main() -> None:
     p7.add_argument("--budget", type=float, help="总价上限（元）；超预算不删，只标超")
     p7.add_argument("--berth", default="any", choices=["any", "sleeper", "seat"], help="夜车席别偏好：sleeper=要卧铺")
     p7.add_argument("--max-transfers", dest="max_transfers", type=int, help="只保留 ≤N 次换乘（缺省取 gateway 的）")
+    p7.add_argument("--overnight", action="store_true",
+                    help="只保留跨日到达（过夜）；缺省取 gateway 的 overnight 设置")
     p7.add_argument("--detour-tol", dest="detour_tol", type=float, default=-0.05,
                     help="走廊投影容差：换乘站 t<容差 判绕路，默认 -0.05")
     p7.add_argument("--show-detour", dest="show_detour", action="store_true", help="把 D 组（绕路/不推荐）也打印出来")
@@ -811,21 +821,44 @@ def main() -> None:
         def valid_row(r: dict) -> bool:
             return r["arrive"] != "24:00" and r["duration"] != "99:59" and bool(r["arrive"]) and bool(r["depart"])
 
+        overnight = bool(getattr(args, "overnight", False))
+
+        def arr_abs_pair(r: dict):
+            dep = hm(r["depart"])
+            arr = hm(r["arrive"])
+            if dep is None or arr is None:
+                return None, None
+            return dep, arr + (1440 if (r["arrive_next_day"] or arr < dep) else 0)
+
         def qual(r: dict) -> bool:
-            return r["arrive_next_day"] or r["arrive"] <= args.arrive_before
+            """到达时限按绝对分钟判断：<= 次日 arrive-before；当日 22:28 也早于次日 12:00。
+            只有显式 --overnight 才要求跨日到达。"""
+            _dep, aa = arr_abs_pair(r)
+            if aa is None or aa > deadline:
+                return False
+            if overnight and aa < 1440:
+                return False
+            return True
+
+        def dep_ok(r: dict) -> bool:
+            return not args.after or r["depart"] >= args.after
 
         # 1) 直达兜底：出发城市 → 终到城市（12306 城市对查询会返回同城全部站）
         raw, _ = get_trains(client, args.date, frm["code"], to["code"],
                             refresh=args.refresh, no_cache=args.no_cache)
         direct_all = [parse_row(x, code2name) for x in raw]
         direct_all = [r for r in direct_all if valid_row(r)]
-        direct = [r for r in direct_all if r["to_station"] in accept and qual(r)]
-        direct_portal = [r for r in direct_all if r["to_station"] in portal_all and qual(r)]
+        # 用于种 G 的“到达合格”集合（不按 --after 裁剪，避免收口站表因早班车被砍小）
+        direct_accept_all = [r for r in direct_all if r["to_station"] in accept and qual(r)]
+        direct_portal_all = [r for r in direct_all if r["to_station"] in portal_all and qual(r)]
+        # 覆盖声明/直达组只统计同时满足 --after 的直达车
+        direct = [r for r in direct_accept_all if dep_ok(r)]
+        direct_portal = [r for r in direct_portal_all if dep_ok(r)]
 
         # 2) G = 直达车（终到 + 同城门户）stops 并集，按 出发省+邻省 过滤，排除终到城市各站
         g_names: list[str] = []
         seen_g: set[str] = set()
-        for r in direct + direct_portal:
+        for r in direct_accept_all + direct_portal_all:
             st, _ = get_stops(client, args.date, r["train_no"], r["from_code"], r["to_code"],
                               refresh=args.refresh, no_cache=args.no_cache)
             for s in st:
@@ -1033,7 +1066,7 @@ def main() -> None:
         # 7) 枚举 起点→accept 的全部时间可行链（≤ max_transfers 次换乘）
         raw_chains, truncated = enumerate_chains(
             edges, set(frm_city), accept, after_min, deadline, margin, max_tr, cap=args.cap,
-            same_day_max=ab_min)
+            overnight=overnight)
         chains: list[list[dict]] = []
         seen_c: set = set()
         for c in raw_chains:
@@ -1061,6 +1094,7 @@ def main() -> None:
                 "date": args.date, "from": frm["name"], "to": to["name"], "accept": sorted(accept),
                 "city_stations": city_st, "portals": portal_all, "frm_city": frm_city,
                 "arrive_before": args.arrive_before, "after": args.after,
+                "overnight": overnight,
                 "margin": margin, "max_transfers": max_tr,
                 "province": args.province, "scope": sorted(scope),
                 "conn_proxy": conn_proxy,
@@ -1116,11 +1150,12 @@ def main() -> None:
         after_min = hm(meta.get("after")) if meta.get("after") else 0
         ab_min = hm(meta["arrive_before"])
         deadline = 1440 + ab_min
+        overnight = bool(getattr(args, "overnight", False) or meta.get("overnight", False))
         margin = int(meta.get("margin", 30))
         accept = set(meta["accept"])
         frm_city = set(meta["frm_city"])
         raw_chains, truncated = enumerate_chains(edges, frm_city, accept, after_min, deadline, margin, max_tr,
-                                                 same_day_max=ab_min)
+                                                 overnight=overnight)
         chains: list[list[dict]] = []
         seen_c: set = set()
         for c in raw_chains:
@@ -1211,9 +1246,10 @@ def main() -> None:
                 if cross:
                     overnight_idx = i
             if overnight_idx is None:
-                # 没有跨零点段：把跨日（day>=1 发车）的最长一段当夜车
-                cands = [i for i, e in enumerate(chain) if e["arr_abs"] - e["dep_abs"] >= 180]
-                overnight_idx = cands[-1] if cands else None
+                # 没有跨零点段：只有次日发车（00:00 后）或跨日到达的段才算夜车；
+                # 当日 18:40→22:28 这种直达不算过夜，不能套“卧铺”偏好。
+                cands = [i for i, e in enumerate(chain) if e["dep_abs"] >= 1440 or e["arr_abs"] > 1440]
+                overnight_idx = max(cands, key=lambda i: chain[i]["arr_abs"] - chain[i]["dep_abs"]) if cands else None
             for i, e in enumerate(chain):
                 pr = leg_price(e)
                 is_night = (i == overnight_idx)
@@ -1329,9 +1365,11 @@ def main() -> None:
         counts = {g: sum(1 for p in plans if p["group"] == g) for g in ("直达", "A", "B", "C", "D")}
         list_detour = args.show_detour or args.json
         lines: list[str] = []
-        lines.append(f"# 方案清单  {meta['from']} → {meta['to']}  出发日 {date}（{meta.get('after') or '00:00'} 后发车，次日 {meta['arrive_before']} 前到）")
+        arr_rule = f"次日 {meta['arrive_before']} 前到" + ("（必须过夜/跨日到）" if overnight else "（当日到达也算）")
+        lines.append(f"# 方案清单  {meta['from']} → {meta['to']}  出发日 {date}（{meta.get('after') or '00:00'} 后发车，{arr_rule}）")
         lines.append(f"约束：最多 {max_tr} 次换乘 ｜ 终到只认 {','.join(sorted(accept))}（同城站走最后一公里接驳） ｜ 走廊容差 t≥{tol} ｜ "
-                     f"预算 {args.budget if args.budget is not None else '不限'} ｜ 席别偏好 {args.berth}")
+                     f"预算 {args.budget if args.budget is not None else '不限'} ｜ 席别偏好 {args.berth}"
+                     + (" ｜ 必须过夜" if overnight else ""))
         if truncated:
             lines.append("⚠️ 链路命中 cap 被截断，结果可能不全")
         bad = [p for p in plans if p["missing_price"]]
@@ -1367,6 +1405,7 @@ def main() -> None:
             lines.append(f"提示：另有 D 组（绕路/不推荐）{counts['D']} 条没有列出（比如先往反方向折返再去终点的路线）。想看可以说“看绕路”，或重跑加 --show-detour。")
         summary = {"file": str(gpath), "date": date, "from": meta["from"], "to": meta["to"],
                    "after": meta.get("after"), "arrive_before": meta.get("arrive_before"),
+                   "overnight": overnight,
                    "max_transfers": max_tr, "counts": counts, "total": len(plans), "budget": args.budget,
                    "berth": args.berth, "detour_tol": tol, "show_detour": bool(args.show_detour)}
         pd = CACHE / "plans"

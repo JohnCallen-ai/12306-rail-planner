@@ -10,7 +10,7 @@
   - 首段出发：第 1 段上车时刻（分钟，从出发日 00:00 起算）；
   - 夜车发车：过夜主段（night=true）的发车时刻，同样从出发日 00:00 起算，
     所以 23:00 后发车与次日 00:30 发车能按同一时间轴比较（如“≥20:00”会包含次日凌晨发的夜车）；
-  - 到达不晚于：当日到达 ≤ 该时刻，或跨日到达 ≤ 次日该时刻（同一日 22:00 到不算“次日 12:00 前到”）。
+  - 到达不晚于：按绝对到达时间 ≤ 次日该时刻（当日 22:00 到也早于次日 12:00，应算；如必须过夜，用“只看次日到达”）。
 
 页面能力：首段出发≥/≤、夜车发车≥/≤/凌晨、到达不晚于（按日判断）、只看次日到达、总耗时上限、
 组筛选（D 绕路默认折叠）、只看★、中转站独立速查（含接驳标记）、出发站、到达方式（含/不含接驳）、
@@ -52,8 +52,9 @@ def hm(t: str | None) -> int | None:
 
 
 def arrive_ok(arrive_abs: int, lim_min: int) -> bool:
-    """到达不晚于 lim：当日到 ≤ lim，或跨日到 ≤ 次日 lim。与页面 JS 的 arriveOk() 同口径。"""
-    return arrive_abs <= lim_min or (arrive_abs >= 1440 and arrive_abs <= 1440 + lim_min)
+    """到达不晚于次日 lim：按绝对分钟判断，当日到达（如 22:28）也早于次日 12:00。
+    如必须过夜，用“只看次日到达”（arrive_abs >= 1440）单独约束。与页面 JS 的 arriveOk() 同口径。"""
+    return arrive_abs <= 1440 + lim_min
 
 
 def dep_ok(dep_abs: int | None, ge: str | int | None = None, le: str | int | None = None) -> bool:
@@ -153,7 +154,7 @@ const $ = s=>document.querySelector(s);
 const esc = s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const hm = t=>{if(!t)return null;const a=String(t).split(':');const h=+a[0],m=+a[1];if(isNaN(h)||isNaN(m))return null;return h*60+m;};
 const fmtWait = w=>w==null?'':(w>=60?(Math.floor(w/60)+'h'+String(w%60).padStart(2,'0')):(w+'分'));
-function arriveOk(abs,lim){ return abs<=lim || (abs>=1440 && abs<=1440+lim); }
+function arriveOk(abs,lim){ return abs<=1440+lim; }
 function depOk(abs,ge,le){ if(abs==null)return false; const g=hm(ge),l=hm(le); if(g!=null&&abs<g)return false; if(l!=null&&abs>l)return false; return true; }
 
 const DEF = {depGe:SUM.after||'', depLe:'', nightGe:'', nightLe:'', nightMidnight:false,
@@ -471,7 +472,8 @@ def build_html(data: dict, plan_path: Path) -> str:
     title = f"{s.get('from','')} → {s.get('to','')} 铁路方案筛选器"
     after = s.get('after') or '不限'
     ab = s.get('arrive_before') or '不限'
-    sub = (f"出发日 {s.get('date','')} ｜ 约束 {html.escape(str(after))} 后发车 · 次日 {html.escape(str(ab))} 前到 ｜ "
+    overnight_note = "（必须过夜）" if s.get('overnight') else "（当日到达也算）"
+    sub = (f"出发日 {s.get('date','')} ｜ 约束 {html.escape(str(after))} 后发车 · 次日 {html.escape(str(ab))} 前到{overnight_note} ｜ "
            f"预算 {s.get('budget') if s.get('budget') is not None else '不限'} 元 ｜ 席别偏好 {s.get('berth','any')} ｜ 走廊容差 {s.get('detour_tol','-0.05')} ｜ "
            f"共 {len(data.get('plans', []))} 条可行链（生成于 {time.strftime('%Y-%m-%d %H:%M')}，数据源 {html.escape(plan_path.name)}）")
     payload = json.dumps({"summary": s, "plans": data.get("plans", [])}, ensure_ascii=False)
