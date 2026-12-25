@@ -188,6 +188,19 @@ def test_misc():
     print("PASS 5 席别余票别名 / 跨零点经停时间累计")
 
 
+def test_report_mobile_structure():
+    """筛选器包含手机端车票卡片容器、底部筛选抽屉与内嵌票面底图。"""
+    import report_html as rep
+    data = {"summary": {"from": "甲", "to": "乙", "date": "2027-01-08", "after": "18:00",
+                        "arrive_before": "12:00", "max_transfers": 2, "counts": {}, "total": 0,
+                        "budget": None, "berth": "any"},
+            "plans": []}
+    h = rep.build_html(data, Path("x.json"))
+    assert 'id="mobileList"' in h and 'id="filterPanel"' in h and 'id="openFilter"' in h
+    assert 'viewport-fit=cover' in h and '--ticket-bg' in h
+    print("PASS 6b 手机端车票卡片结构：容器、筛选抽屉、内嵌底图齐备")
+
+
 def test_report_filter_rules():
     """筛选器时间口径：首段/夜车出发按出发日 00:00 起算；到达按“当日≤时刻 或 跨日≤次日时刻”。"""
     import report_html as rep
@@ -335,6 +348,7 @@ if __name__ == "__main__":
     test_arrival_semantics()
     test_detour()
     test_misc()
+    test_report_mobile_structure()
     test_report_filter_rules()
     test_trip_merge_invariants()
     test_station_board_dedupe_and_emu()
