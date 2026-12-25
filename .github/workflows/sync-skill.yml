@@ -1,0 +1,31 @@
+name: Sync skill v3.0.0
+
+on:
+  push:
+    paths:
+      - .github/workflows/sync-skill.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Download and unzip
+        run: |
+          curl -L --fail -A 'Mozilla/5.0' -o /tmp/skill.zip "https://aka.doubaocdn.com/s/jdm2BR65Wa"
+          unzip -o /tmp/skill.zip -d /tmp/skill
+          rm -rf .github/workflows/sync-skill.yml
+          cp -r /tmp/skill/12306-rail-planner/. .
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "feat: 更新 12306-rail-planner v3.0.0（手机端车票 H5 重大更新与公开致谢）" || echo "no changes"
+          git push origin main
